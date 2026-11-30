@@ -1,0 +1,38 @@
+<script>
+  import { copyWithToast } from "../../utils/toast";
+
+  async function zoomFigure(figure: HTMLElement) {
+    const { openFancyboxGallery } = await import("../../utils/fancybox");
+    const img = figure.querySelector("img");
+    await openFancyboxGallery(
+      [
+        {
+          src: figure.dataset.zoomSrc || img?.currentSrc || img?.src || "",
+          caption: figure.dataset.zoomCaption || "",
+          width: Number(figure.dataset.zoomWidth) || undefined,
+          height: Number(figure.dataset.zoomHeight) || undefined,
+        },
+      ],
+      0,
+      { thumbs: false, origin: () => img },
+    );
+  }
+
+  document.addEventListener("click", (event) => {
+    const target = event.target as Element | null;
+    if (!target) return;
+    const anchor = target.closest<HTMLButtonElement>(".heading-anchor");
+    if (anchor) {
+      const heading = anchor.closest<HTMLElement>("h2[id], h3[id], h4[id]");
+      if (!heading) return;
+      const url = `${location.origin}${location.pathname}#${encodeURIComponent(heading.id)}`;
+      void copyWithToast(url, "Link copied");
+      return;
+    }
+    const figure = target.closest<HTMLElement>(".post-zoomable");
+    if (figure && (target.closest("[data-zoom-figure]") || target.closest("picture, img"))) {
+      void zoomFigure(figure);
+    }
+  });
+
+</script>

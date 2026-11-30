@@ -78,6 +78,36 @@ function openExternalLinks() {
   };
 }
 
+function headingAnchors() {
+  const textOf = (node) =>
+    node.type === "text"
+      ? node.value
+      : Array.isArray(node.children)
+        ? node.children.map(textOf).join("")
+        : "";
+  return (tree) => {
+    const walk = (node) => {
+      if (!node || typeof node !== "object") return;
+      if (node.type === "element" && ["h2", "h3", "h4"].includes(node.tagName)) {
+        const label = textOf(node).trim();
+        node.children.push({
+          type: "element",
+          tagName: "button",
+          properties: {
+            type: "button",
+            className: ["heading-anchor"],
+            ariaLabel: `Copy link to section: ${label}`,
+          },
+          children: [],
+        });
+        return;
+      }
+      if (Array.isArray(node.children)) node.children.forEach(walk);
+    };
+    walk(tree);
+  };
+}
+
 function keepTableWordsWhole() {
   const hyphenated = /\S*\w[-\u2010\u2011]\w\S*/g;
   const wrapText = (node) => {
@@ -127,7 +157,7 @@ export default defineConfig({
     defaultStrategy: "hover",
   },
   markdown: {
-    rehypePlugins: [openExternalLinks, keepTableWordsWhole],
+    rehypePlugins: [openExternalLinks, keepTableWordsWhole, headingAnchors],
     shikiConfig: {
       themes: {
         light: "github-light",

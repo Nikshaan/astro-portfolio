@@ -1,5 +1,5 @@
 ---
-import { Picture } from "astro:assets";
+import { Picture, getImage } from "astro:assets";
 import type { ImageMetadata } from "astro";
 
 interface Props {
@@ -24,12 +24,21 @@ if (shotWidth) {
   sizes = `(min-width: ${shotWidth + 32}px) ${shotWidth}px, calc(100vw - 32px)`;
   if (desktop) sizes = `(min-width: 1024px) ${Math.min(shotWidth, desktopWidth)}px, ${sizes}`;
 }
+const zoomImage = await getImage({ src, width: src.width, format: "avif" });
 ---
 
 <figure
-  class:list={[shotWidth && "post-figure-shot", desktop && "post-figure-desktop"]}
+  class:list={["post-zoomable", shotWidth && "post-figure-shot", desktop && "post-figure-desktop"]}
   style={shotWidth ? `--shot-width: ${shotWidth}px` : undefined}
+  data-zoom-src={zoomImage.src}
+  data-zoom-width={src.width}
+  data-zoom-height={src.height}
+  data-zoom-caption={caption || alt}
 >
+  <button type="button" class="post-pill-btn post-zoom-overlay" data-zoom-figure aria-label={`Zoom image: ${alt}`}>
+    <span class="icon-expand" aria-hidden="true"></span>
+    Zoom
+  </button>
   <Picture
     src={src}
     alt={alt}

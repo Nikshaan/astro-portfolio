@@ -30,6 +30,52 @@ const diagramWidth = Number(viewBox[2]);
 const widthStyle = Number.isFinite(diagramWidth) && diagramWidth > 0 ? `--diagram-width: ${diagramWidth}px` : undefined;
 
 svg = svg.replace(/<svg\b/, '<svg focusable="false" aria-hidden="true"');
+
+const rgb = (r: number, g: number, b: number) =>
+  new RegExp(`rgba?\\(\\s*${r}\\s*,\\s*${g}\\s*,\\s*${b}\\s*\\)`, "gi");
+const hex = (value: string) => new RegExp(`#${value}(?![0-9a-f])`, "gi");
+const PALETTE: Array<[RegExp, string]> = [
+  [/rgba\(\s*226\s*,\s*232\s*,\s*240\s*,\s*0?\.5\s*\)/gi, "muted-a"],
+  [hex("ffffff"), "surface"],
+  [hex("f8fafc"), "node"],
+  [hex("e2e8f0"), "muted"],
+  [hex("475569"), "stroke"],
+  [hex("64748b"), "edge"],
+  [hex("0b0b0b"), "edge"],
+  [hex("1e293b"), "text"],
+  [hex("333"), "text"],
+  [hex("000000"), "text-strong"],
+  [hex("000"), "text-strong"],
+  [hex("fff5ad"), "note"],
+  [hex("9b8b74"), "note-stroke"],
+  [hex("fef2f2"), "stop-bg"],
+  [rgb(254, 242, 242), "stop-bg"],
+  [hex("b91c1c"), "stop-stroke"],
+  [rgb(185, 28, 28), "stop-stroke"],
+  [hex("7f1d1d"), "stop-text"],
+  [rgb(127, 29, 29), "stop-text"],
+  [hex("f0fdf4"), "ok-bg"],
+  [rgb(240, 253, 244), "ok-bg"],
+  [hex("15803d"), "ok-stroke"],
+  [rgb(21, 128, 61), "ok-stroke"],
+  [hex("14532d"), "ok-text"],
+  [rgb(20, 83, 45), "ok-text"],
+  [hex("fffbeb"), "warn-bg"],
+  [rgb(255, 251, 235), "warn-bg"],
+  [hex("b45309"), "warn-stroke"],
+  [rgb(180, 83, 9), "warn-stroke"],
+  [hex("78350f"), "warn-text"],
+  [rgb(120, 53, 15), "warn-text"],
+];
+const themeCss = (css: string) =>
+  PALETTE.reduce(
+    (out, [pattern, name]) => out.replace(pattern, (match) => `var(--mmd-${name}, ${match})`),
+    css,
+  );
+svg = svg
+  .replace(/<style>([\s\S]*?)<\/style>/g, (_, css: string) => `<style>${themeCss(css)}</style>`)
+  .replace(/style="([^"]*)"/g, (_, css: string) => `style="${themeCss(css)}"`);
+
 ---
 
 <figure class="post-mermaid">

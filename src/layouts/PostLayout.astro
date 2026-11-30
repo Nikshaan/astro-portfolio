@@ -7,9 +7,11 @@ import PostTags from "../components/blog/PostTags.astro";
 import AuthorByline from "../components/blog/AuthorByline.astro";
 import ShareButton from "../components/blog/ShareButton.astro";
 import CodeCopy from "../components/blog/CodeCopy.astro";
+import PostEnhancements from "../components/blog/PostEnhancements.astro";
 import NavbarWrapper from "../components/NavbarWrapper.astro";
 import LlmBanner from "../components/blog/LlmBanner.astro";
 import { getReadingTime } from "../utils/readingTime";
+import "../styles/post-extras.css";
 import { BLOG_ARCHIVE_ENABLED } from "../lib/blogArchive";
 import { getImage } from "astro:assets";
 import { readFileSync } from "node:fs";
@@ -25,6 +27,8 @@ interface Props {
 
 const { post, headings, prevPost, nextPost } = Astro.props;
 const readingStats = getReadingTime(post.body || "");
+const nextReading = nextPost ? getReadingTime(nextPost.body || "").text : null;
+const prevReading = prevPost ? getReadingTime(prevPost.body || "").text : null;
 const hasToc = headings.some((h) => h.depth === 2 || h.depth === 3);
 const authorAvatar = await getImage({
   src: beeImage,
@@ -264,6 +268,7 @@ const jsonLd = {
                     <span class="font-heading font-medium text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)] line-clamp-2">
                       {nextPost.data.title}
                     </span>
+                    <span class="mt-2 text-xs text-[var(--text-tertiary)]">{nextReading}</span>
                   </a>
                 ) : (
                   <div />
@@ -280,6 +285,7 @@ const jsonLd = {
                     <span class="font-heading font-medium text-sm text-[var(--text-primary)] group-hover:text-[var(--accent)] line-clamp-2">
                       {prevPost.data.title}
                     </span>
+                    <span class="mt-2 text-xs text-[var(--text-tertiary)]">{prevReading}</span>
                   </a>
                 ) : (
                   <div />
@@ -294,22 +300,31 @@ const jsonLd = {
 
   <CodeCopy />
 
+  <template data-post-enhance><PostEnhancements /></template>
+  <script is:inline>
+    (function () {
+      var template = document.querySelector("template[data-post-enhance]");
+      if (!template) return;
+      var mounted = false;
+      function mount() {
+        if (mounted || !template.parentNode) return;
+        mounted = true;
+        template.parentNode.replaceChild(document.importNode(template.content, true), template);
+      }
+      function schedule() {
+        if ("requestIdleCallback" in window) window.requestIdleCallback(mount, { timeout: 1500 });
+        else window.setTimeout(mount, 300);
+      }
+      if (document.readyState === "complete") schedule();
+      else window.addEventListener("load", schedule, { once: true });
+      window.addEventListener("pointerdown", mount, { once: true, capture: true });
+      window.addEventListener("keydown", mount, { once: true, capture: true });
+    })();
+  </script>
+
   <script is:inline>
     (function () {
       if (typeof window === "undefined") return;
-
-      function setupHeadingAnchors() {
-        var headings = document.querySelectorAll(".post-prose h2, .post-prose h3, .post-prose h4");
-        headings.forEach(function (h) {
-          if (!h.id || h.querySelector(".heading-anchor")) return;
-          var anchor = document.createElement("a");
-          anchor.className = "heading-anchor";
-          anchor.href = "#" + h.id;
-          anchor.setAttribute("aria-label", "Anchor link for " + h.textContent);
-          anchor.textContent = "#";
-          h.appendChild(anchor);
-        });
-      }
 
       function wrapTables() {
         var tables = document.querySelectorAll(".post-prose table:not([data-wrapped])");
@@ -395,7 +410,6 @@ const jsonLd = {
       }
 
       function initArticle() {
-        setupHeadingAnchors();
         wrapTables();
         setupBackLink();
         setupBackToTop();
