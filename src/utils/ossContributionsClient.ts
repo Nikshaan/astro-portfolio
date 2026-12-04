@@ -47,6 +47,7 @@ function validateOss(data: unknown): Contribution[] {
 const resource = createLiveResource<Contribution[]>({
   key: PERSISTENT_CACHE_KEY,
   url: "api/oss-contributions",
+  snapshotUrl: "api/snapshot/oss-contributions.json",
   validate: validateOss,
   isUsable: (items) => items.length > 0,
   freshMs: FRESH_MS,
@@ -68,4 +69,8 @@ export function subscribeOssContributions(
   listener: Parameters<typeof resource.subscribe>[0],
 ): () => void {
   return resource.subscribe(listener);
+}
+
+export function retryOssContributions(): void {
+  void resource.retry().catch(() => {});
 }

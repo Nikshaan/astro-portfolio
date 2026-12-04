@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LazyMotion, domAnimation } from "framer-motion";
-import { Github, MapPin, FileText } from "lucide-react";
+import { Github, MapPin, FileText, Copy } from "lucide-react";
+import { copyWithToast } from "../utils/toast";
 import cardsData from "../data/cardsdata.json";
 import Clock from "./clock";
 import BentoGrid from "./bento/BentoGrid";
@@ -22,6 +23,12 @@ import certificateImg from "../data/Nikshaan Shetty Certificate.webp";
 import lorImg from "../data/Nikshaan Shetty LOR.webp";
 import { BEE_IMAGE_SIZES } from "../lib/imageSizes";
 import { takeRestoredModal } from "../utils/restoredPageState";
+import { modalKeyFromHash, useHashModalOpen } from "../hooks/useModalHistory";
+
+const ME_MODAL_KEYS: Record<string, string> = {
+  experience: "work-experience",
+  win: "hackathons",
+};
 
 const defaultImages: Record<string, any> = {
   beeImage: beeImage,
@@ -112,7 +119,12 @@ const MeBentoGrid: React.FC<MeBentoGridProps> = ({ optimizedImages }) => {
     const restored = takeRestoredModal((modal) =>
       cardsData.some((card) => `card-${card.id}` === modal && ["experience", "win"].includes(card.id)),
     );
-    if (!restored?.modal) return;
+    if (!restored?.modal) {
+      const hashKey = modalKeyFromHash();
+      const fromHash = Object.keys(ME_MODAL_KEYS).find((id) => ME_MODAL_KEYS[id] === hashKey);
+      if (fromHash) setSelectedId(fromHash);
+      return;
+    }
     setRestoredScroll(restored.modalScroll ?? 0);
     setSelectedId(restored.modal.slice("card-".length));
   }, []);
@@ -121,6 +133,11 @@ const MeBentoGrid: React.FC<MeBentoGridProps> = ({ optimizedImages }) => {
     setSelectedId(null);
     setRestoredScroll(0);
   }, []);
+
+  useHashModalOpen((key) => {
+    const id = Object.keys(ME_MODAL_KEYS).find((cardId) => ME_MODAL_KEYS[cardId] === key);
+    if (id) setSelectedId(id);
+  });
 
   if (!introCard) return null;
 
@@ -359,17 +376,28 @@ const MeBentoGrid: React.FC<MeBentoGridProps> = ({ optimizedImages }) => {
                   linkedin.com/in/nikshaan-shetty
                 </p>
               </a>
-              <a
-                href={locationCard.data.links.email}
-                className="flex items-center gap-3 group/link"
-              >
-                <div className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 bg-[var(--surface-raised)]">
-                  <img src={gmailColor.src} alt="" className="w-4 h-4" />
-                </div>
-                <p className="type-body-sm truncate group-hover/link:text-[var(--accent)] transition-colors">
-                  nikshaanshetty06@gmail.com
-                </p>
-              </a>
+              <div className="flex items-center gap-2 min-w-0">
+                <a
+                  href={locationCard.data.links.email}
+                  className="flex items-center gap-3 group/link min-w-0 flex-1"
+                >
+                  <div className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 bg-[var(--surface-raised)]">
+                    <img src={gmailColor.src} alt="" className="w-4 h-4" />
+                  </div>
+                  <p className="type-body-sm truncate group-hover/link:text-[var(--accent)] transition-colors">
+                    nikshaanshetty06@gmail.com
+                  </p>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void copyWithToast("nikshaanshetty06@gmail.com", "Email copied")}
+                  className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 text-[var(--text-tertiary)] hover:text-[var(--accent)] hover:bg-[var(--surface-raised)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] transition-colors cursor-pointer"
+                  aria-label="Copy email address"
+                  title="Copy email"
+                >
+                  <Copy size={15} aria-hidden="true" />
+                </button>
+              </div>
             </div>
           </BentoCard>
         )}
@@ -381,6 +409,7 @@ const MeBentoGrid: React.FC<MeBentoGridProps> = ({ optimizedImages }) => {
         layoutId={selectedId ? `card-${selectedId}` : undefined}
         titleId="me-modal-title"
         closeLabel="Close details"
+        historyKey={selectedId ? ME_MODAL_KEYS[selectedId] : undefined}
         contentRef={wrapperRef}
         initialScrollTop={restoredScroll}
       >

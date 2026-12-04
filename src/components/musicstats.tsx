@@ -1,6 +1,8 @@
 import { memo } from "react";
 import MusicCharts from "./musiccharts";
 import { useMusicStatsLive } from "../hooks/useMusicStatsLive";
+import { retryMusicStats } from "../utils/musicStatsClient";
+import LoadError from "./LoadError";
 import {
   MUSIC_STATS_SHELL,
   MUSIC_STATS_UPPER,
@@ -19,9 +21,7 @@ export default memo(function MusicStatsClient() {
       <div
         className={`${MUSIC_STATS_SHELL} shrink-0 items-center justify-center`}
       >
-        <div className="type-body-sm text-[var(--text-tertiary)]">
-          Couldn't load music stats right now.
-        </div>
+        <LoadError what="music stats" onRetry={retryMusicStats} />
       </div>
     );
   }

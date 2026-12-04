@@ -8,7 +8,9 @@ import {
   type ContributionLevel,
   type ContributionWeek,
   type GitHubAPIResponse,
+  retryGithubContributions,
 } from "../utils/githubContributionsClient";
+import LoadError from "./LoadError";
 import styles from "./githubContributions.module.css";
 import { Placeholder } from "./Placeholder";
 
@@ -274,7 +276,7 @@ export default memo(function GithubContributions({
         {loading ? (
           <HeatmapSkeleton />
         ) : error ? (
-          <p className="type-body-sm text-[var(--text-tertiary)] text-center py-4">{error}</p>
+          <LoadError what="contributions" onRetry={retryGithubContributions} className="py-4" />
         ) : weeks.length > 0 ? (
           <>
             <div

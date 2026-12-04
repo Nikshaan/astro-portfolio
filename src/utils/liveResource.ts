@@ -17,6 +17,7 @@ export interface LiveResourceOptions<T> {
   maxAgeMs?: number;
   onFetch?: () => void;
   isUsable?: (data: T) => boolean;
+  snapshotUrl?: string;
 }
 
 const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -57,6 +58,7 @@ export function createLiveResource<T>(options: LiveResourceOptions<T>) {
     maxAgeMs = DEFAULT_MAX_AGE_MS,
     onFetch,
     isUsable,
+    snapshotUrl,
   } = options;
   const staleAfterMs = options.staleAfterMs ?? freshMs;
   const href = buildApiUrl(url);
@@ -72,6 +74,7 @@ export function createLiveResource<T>(options: LiveResourceOptions<T>) {
   let fetchedAt = 0;
   let diskBooted = false;
   let inflight: Promise<T> | null = null;
+  let buildSnapshot: Promise<boolean> | null = null;
   let snapshot: LiveSnapshot<T> = SERVER_SNAPSHOT;
 
   function bootFromDisk() {
@@ -188,16 +191,51 @@ export function createLiveResource<T>(options: LiveResourceOptions<T>) {
     }
   }
 
-  async function revalidate(silent: boolean): Promise<T> {
+  function loadBuildSnapshot(): Promise<boolean> {
+    if (!snapshotUrl || typeof window === "undefined") return Promise.resolve(false);
+    buildSnapshot ??= (async () => {
+      try {
+        const response = await fetch(buildApiUrl(snapshotUrl), {
+          headers: { Accept: "application/json" },
+        });
+        if (!response.ok) return false;
+        const body = (await response.json()) as { fetchedAt?: number; data?: unknown };
+        if (body.data == null) return false;
+        const parsed = validate(body.data);
+        if (isUsable && !isUsable(parsed)) return false;
+        if (data !== null && dataIsUsable) return true;
+        data = parsed;
+        dataIsUsable = true;
+        fetchedAt = Number(body.fetchedAt) || 0;
+        setSnapshot({ data: parsed, loading: false, error: null, fetchedAt });
+        return true;
+      } catch {
+        return false;
+      }
+    })().then((ok) => {
+      if (!ok) buildSnapshot = null;
+      return ok;
+    });
+    return buildSnapshot;
+  }
+
+  async function revalidate(silent: boolean, force = false): Promise<T> {
     if (!silent || data === null) {
       setSnapshot({ loading: data === null, error: null });
     }
 
     try {
-      return await load();
+      const result = await load(force ? { force: true, cache: "no-cache" } : undefined);
+      if (!dataIsUsable) await loadBuildSnapshot();
+      return data ?? result;
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : "Failed to load resource";
+      if (data !== null && dataIsUsable) {
+        setSnapshot({ data, loading: false, error: null });
+        return data;
+      }
+      if (await loadBuildSnapshot()) return data as T;
       if (data !== null) {
         setSnapshot({ data, loading: false, error: null });
         return data;
@@ -205,6 +243,10 @@ export function createLiveResource<T>(options: LiveResourceOptions<T>) {
       setSnapshot({ data: null, loading: false, error: message, fetchedAt: null });
       throw err;
     }
+  }
+
+  function retry(): Promise<T> {
+    return revalidate(false, true);
   }
 
   function poll(minGapMs: number) {
@@ -267,5 +309,5 @@ export function createLiveResource<T>(options: LiveResourceOptions<T>) {
     return SERVER_SNAPSHOT;
   }
 
-  return { read, load, subscribe, getSnapshot, getServerSnapshot };
+  return { read, load, retry, subscribe, getSnapshot, getServerSnapshot };
 }

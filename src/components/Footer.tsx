@@ -1,5 +1,6 @@
 import { useCallback } from "react";
-import { MoveRight, Github, Linkedin, Mail } from "lucide-react";
+import { MoveRight, Github, Linkedin, Mail, Copy } from "lucide-react";
+import { copyWithToast } from "../utils/toast";
 import { BLOG_ARCHIVE_ENABLED } from "../lib/blogArchive";
 
 const Footer = ({ revealEarly = false }: { revealEarly?: boolean }) => {
@@ -63,7 +64,7 @@ const Footer = ({ revealEarly = false }: { revealEarly?: boolean }) => {
 
         <div className="grid grid-cols-1 lg:grid-cols-2">
           <div className="p-8 md:p-12 flex flex-col justify-between gap-8 border-b lg:border-b-0 lg:border-r border-[var(--border-subtle)] overflow-hidden footer-transition">
-            <div>
+            <div className="flex items-center gap-3 min-w-0">
               <a
                 href="mailto:nikshaanshetty06@gmail.com"
                 className="group inline-flex items-center gap-2 md:gap-4 type-footer-contact text-[var(--text-primary)] hover:text-[var(--text-secondary)] footer-transition max-w-full min-w-0"
@@ -73,6 +74,15 @@ const Footer = ({ revealEarly = false }: { revealEarly?: boolean }) => {
                   <MoveRight className="w-3 h-3 md:w-5 md:h-5" />
                 </span>
               </a>
+              <button
+                type="button"
+                onClick={() => void copyWithToast("nikshaanshetty06@gmail.com", "Email copied")}
+                className="shrink-0 p-2 md:p-2.5 rounded-full border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] footer-transition cursor-pointer"
+                aria-label="Copy email address"
+                title="Copy email"
+              >
+                <Copy className="w-3.5 h-3.5 md:w-4 md:h-4" aria-hidden="true" />
+              </button>
             </div>
 
             <div className="flex gap-2">

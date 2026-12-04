@@ -253,6 +253,34 @@ const optimizedBeeImage = await getImage({
       io.observe(section);
     })();
   </script>
+  <script is:inline>
+    (function () {
+      function sectionFor(key) {
+        if (key.indexOf("project-") === 0 || key === "open-source") return "projects";
+        if (key === "travel-map") return "fun";
+        return null;
+      }
+      function reveal(fromLoad) {
+        var key = "";
+        try {
+          key = decodeURIComponent(location.hash.slice(1));
+        } catch (e) {}
+        if (!key || (history.state && history.state.modalKey)) return;
+        var section = sectionFor(key);
+        if (!section) return;
+        if (fromLoad) {
+          var nav = performance.getEntriesByType("navigation")[0];
+          if (nav && nav.type === "back_forward") return;
+        }
+        var el = document.getElementById(section);
+        if (el) el.scrollIntoView({ block: "start" });
+      }
+      reveal(true);
+      window.addEventListener("hashchange", function () {
+        reveal(false);
+      });
+    })();
+  </script>
 </MainLayout>
 
 <style>

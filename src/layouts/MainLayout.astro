@@ -737,6 +737,25 @@ const resolvedOgImage = ogImage
                     if (isFrozen(el)) return;
                     if (playing && playing.has(el)) return;
                     if (playing) playing.add(el);
+                    if (typeof el.animate === "function") {
+                        el.style.setProperty("animation", "none");
+                        el.style.removeProperty("transition");
+                        el.style.setProperty("opacity", "1");
+                        el.style.setProperty("transform", "translateY(0)");
+                        var anim = el.animate(
+                            [
+                                { opacity: 0, transform: "translateY(16px)" },
+                                { opacity: 1, transform: "translateY(0)" },
+                            ],
+                            { duration: 400, easing: "cubic-bezier(0.25, 0.1, 0.25, 1)" },
+                        );
+                        var settle = function () {
+                            freeze(el);
+                        };
+                        anim.onfinish = settle;
+                        anim.oncancel = settle;
+                        return;
+                    }
                     el.style.setProperty("animation", "none");
                     el.style.setProperty("transition", "none");
                     el.style.setProperty("opacity", "0");
@@ -878,10 +897,6 @@ const resolvedOgImage = ogImage
                     "https://github.com/Nikshaan",
                 ],
                 jobTitle: "Applied AI and Software Developer",
-                worksFor: {
-                    "@type": "Organization",
-                    name: "Mentoria",
-                },
                 alumniOf: {
                     "@type": "CollegeOrUniversity",
                     name: "Dwarkadas J. Sanghvi College of Engineering",

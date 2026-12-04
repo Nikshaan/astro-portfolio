@@ -881,22 +881,6 @@ html.restore-pending {
   position: relative;
 }
 
-.post-prose .heading-anchor {
-  opacity: 0;
-  margin-left: 0.4rem;
-  color: var(--accent);
-  text-decoration: none;
-  font-weight: 400;
-  transition: opacity 0.15s ease;
-}
-
-.post-prose h2:hover .heading-anchor,
-.post-prose h3:hover .heading-anchor,
-.post-prose h4:hover .heading-anchor,
-.post-prose .heading-anchor:focus-visible {
-  opacity: 1;
-}
-
 .post-prose ul {
   list-style-type: disc;
   padding-left: 1.5em;
@@ -1144,8 +1128,8 @@ pre.astro-code span {
   align-items: stretch;
   margin: 2em 0;
   padding: 1rem 0.75rem 0.85rem;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  background: var(--mmd-panel);
+  border: 1px solid var(--mmd-panel-border);
   border-radius: var(--radius-card);
 }
 
@@ -1163,7 +1147,7 @@ pre.astro-code span {
   min-width: 0;
 }
 
-.post-prose figure.post-mermaid svg {
+.post-prose figure.post-mermaid .post-mermaid-canvas svg {
   display: block;
   width: 100% !important;
   height: auto !important;
@@ -1174,7 +1158,7 @@ pre.astro-code span {
 }
 
 .post-prose figure.post-mermaid .label {
-  color: #1e293b;
+  color: var(--mmd-text, #1e293b);
 }
 
 .post-prose figure.post-mermaid p,
@@ -1245,3 +1229,43 @@ pre.astro-code span {
   color: var(--accent-strong);
 }
 
+
+html {
+  scrollbar-gutter: stable;
+}
+
+@supports (scrollbar-gutter: stable) {
+  html.with-fancybox body.hide-scrollbar {
+    margin-right: var(--f-body-margin, 0px) !important;
+  }
+}
+
+.site-toast {
+  position: fixed;
+  left: 50%;
+  bottom: max(24px, env(safe-area-inset-bottom));
+  z-index: 10050;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--text-primary);
+  color: var(--surface-page);
+  font-size: var(--type-body-sm);
+  font-weight: 600;
+  box-shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, 8px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.site-toast[data-show] {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .site-toast {
+    transition: opacity 0.1s linear;
+    transform: translate(-50%, 0);
+  }
+}

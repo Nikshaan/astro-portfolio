@@ -1,12 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { LazyMotion, domAnimation } from "framer-motion";
-import { Github, ExternalLink, Star, MessageCircle } from "lucide-react";
+import { LazyMotion, domAnimation, m } from "framer-motion";
+import {
+  Github,
+  ExternalLink,
+  Star,
+  MessageCircle,
+  ChevronLeft,
+  ChevronRight,
+} from "lucide-react";
+import { modalKeyFromHash, useHashModalOpen } from "../hooks/useModalHistory";
 import cardsData from "../data/cardsdata.json";
 import {
   subscribeOssContributions,
+  retryOssContributions,
   type Contribution,
 } from "../utils/ossContributionsClient";
+import LoadError from "./LoadError";
 import { startLlmRepoStarsPolling } from "../utils/llmRepoStarsClient";
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
@@ -199,6 +209,8 @@ function TechStack({ techstack }: { techstack?: string[] }) {
 
 const OSS_MODAL_ID = "oss-contributions";
 const LLM_FROM_SCRATCH_ID = "project-llm-from-scratch";
+const OSS_HISTORY_KEY = "open-source";
+const SWIPE_MIN_PX = 60;
 
 function formatContributionDate(iso: string): string {
   return new Date(iso).toLocaleDateString(undefined, {
@@ -229,6 +241,8 @@ function OssShimmerBar({
 
 const ProjectsBentoGrid: React.FC = () => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [originId, setOriginId] = useState<string | null>(null);
+  const [navDirection, setNavDirection] = useState(0);
   const [activeCategory, setActiveCategory] = useState<"web" | "aiml">("aiml");
   const [restoredScroll, setRestoredScroll] = useState(0);
 
@@ -239,13 +253,38 @@ const ProjectsBentoGrid: React.FC = () => {
         modal === `card-${OSS_MODAL_ID}` ||
         cardsData.some((card) => card.type === "project" && `card-${card.id}` === modal),
     );
-    if (!restored?.modal) return;
-    const id = restored.modal.slice("card-".length);
+    const hashKey = restored?.modal ? null : modalKeyFromHash();
+    const id = restored?.modal
+      ? restored.modal.slice("card-".length)
+      : hashKey === OSS_HISTORY_KEY
+        ? OSS_MODAL_ID
+        : cardsData.some((card) => card.type === "project" && card.id === hashKey)
+          ? hashKey
+          : null;
+    if (!id) return;
     const card = cardsData.find((item) => item.id === id);
     if (card?.category === "web" || card?.category === "aiml") setActiveCategory(card.category);
-    setRestoredScroll(restored.modalScroll ?? 0);
+    setRestoredScroll(restored?.modalScroll ?? 0);
+    setOriginId(id);
     setSelectedId(id);
   }, []);
+
+  const openCard = useCallback((id: string) => {
+    setNavDirection(0);
+    setOriginId(id);
+    setSelectedId(id);
+  }, []);
+
+  useHashModalOpen((key) => {
+    const id =
+      key === OSS_HISTORY_KEY
+        ? OSS_MODAL_ID
+        : cardsData.find((card) => card.type === "project" && card.id === key)?.id;
+    if (!id) return;
+    const card = cardsData.find((item) => item.id === id);
+    if (card?.category === "web" || card?.category === "aiml") setActiveCategory(card.category);
+    openCard(id);
+  });
 
   const selectCategory = useCallback((category: "web" | "aiml") => {
     setActiveCategory(category);
@@ -267,6 +306,8 @@ const ProjectsBentoGrid: React.FC = () => {
         setOssError(false);
       } else if (snap.error && !snap.loading) {
         setOssError(true);
+      } else if (snap.loading) {
+        setOssError(false);
       }
     });
   }, []);
@@ -305,8 +346,61 @@ const ProjectsBentoGrid: React.FC = () => {
 
   const handleClose = useCallback(() => {
     setSelectedId(null);
+    setOriginId(null);
     setRestoredScroll(0);
   }, []);
+
+  const projectIndex = projects.findIndex((p) => p.id === selectedId);
+  const canNavigate = projectIndex !== -1 && projects.length > 1;
+  const prevProject = canNavigate
+    ? projects[(projectIndex - 1 + projects.length) % projects.length]
+    : null;
+  const nextProject = canNavigate ? projects[(projectIndex + 1) % projects.length] : null;
+
+  const goToProject = useCallback(
+    (step: 1 | -1) => {
+      const target = step === 1 ? nextProject : prevProject;
+      if (!target) return;
+      setNavDirection(step);
+      setSelectedId(target.id);
+      setRestoredScroll(0);
+      if (wrapperRef.current) wrapperRef.current.scrollTop = 0;
+    },
+    [nextProject, prevProject],
+  );
+
+  useEffect(() => {
+    if (!canNavigate) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+      e.preventDefault();
+      goToProject(e.key === "ArrowRight" ? 1 : -1);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [canNavigate, goToProject]);
+
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const handleTouchStart = useCallback((e: React.TouchEvent) => {
+    const t = e.touches[0];
+    touchStartRef.current = e.touches.length === 1 ? { x: t.clientX, y: t.clientY } : null;
+  }, []);
+  const handleTouchEnd = useCallback(
+    (e: React.TouchEvent) => {
+      const start = touchStartRef.current;
+      touchStartRef.current = null;
+      if (!start || !canNavigate) return;
+      const t = e.changedTouches[0];
+      const dx = t.clientX - start.x;
+      const dy = t.clientY - start.y;
+      if (Math.abs(dx) < SWIPE_MIN_PX || Math.abs(dy) > Math.abs(dx) * 0.6) return;
+      goToProject(dx < 0 ? 1 : -1);
+    },
+    [canNavigate, goToProject],
+  );
 
   return (
     <LazyMotion features={domAnimation}>
@@ -347,8 +441,8 @@ const ProjectsBentoGrid: React.FC = () => {
               key={project.id}
               span="third"
               expandable
-              onActivate={() => setSelectedId(project.id)}
-              selected={selectedId === project.id}
+              onActivate={() => openCard(project.id)}
+              selected={originId === project.id}
               layoutId={`card-${project.id}`}
               aria-label={`${project.data.name} - view case study`}
             >
@@ -426,8 +520,8 @@ const ProjectsBentoGrid: React.FC = () => {
           <BentoCard
             span="wide"
             expandable
-            onActivate={() => setSelectedId(OSS_MODAL_ID)}
-            selected={selectedId === OSS_MODAL_ID}
+            onActivate={() => openCard(OSS_MODAL_ID)}
+            selected={originId === OSS_MODAL_ID}
             layoutId={`card-${OSS_MODAL_ID}`}
             aria-label="Open Source Contributions - view all"
           >
@@ -440,9 +534,11 @@ const ProjectsBentoGrid: React.FC = () => {
                   {!contributions && !ossError ? (
                     <Placeholder className="h-[1lh] w-[22ch] max-w-full type-body-sm rounded-md" />
                   ) : ossError ? (
-                    <p className="type-body-sm text-[var(--text-tertiary)] italic">
-                      Couldn't load contributions right now.
-                    </p>
+                    <LoadError
+                      what="contributions"
+                      onRetry={retryOssContributions}
+                      className="items-start text-left"
+                    />
                   ) : contributions?.length === 0 ? (
                     <p className="type-body-sm text-[var(--text-tertiary)] italic">
                       No contributions yet - check back soon.
@@ -515,7 +611,11 @@ const ProjectsBentoGrid: React.FC = () => {
             (!!selectedId && !!selectedItem) || selectedId === OSS_MODAL_ID
           }
           onClose={handleClose}
-          layoutId={selectedId ? `card-${selectedId}` : undefined}
+          layoutId={originId ? `card-${originId}` : undefined}
+          stateId={selectedId ? `card-${selectedId}` : undefined}
+          historyKey={
+            selectedId === OSS_MODAL_ID ? OSS_HISTORY_KEY : (selectedId ?? undefined)
+          }
           titleId="project-modal-title"
           closeLabel={
             selectedId === OSS_MODAL_ID
@@ -585,9 +685,11 @@ const ProjectsBentoGrid: React.FC = () => {
                     ))
                   : ossError && !contributions
                     ? (
-                        <p className="type-body-sm text-[var(--text-tertiary)] italic">
-                          Couldn't load contributions right now. Try again in a minute.
-                        </p>
+                        <LoadError
+                          what="contributions"
+                          onRetry={retryOssContributions}
+                          className="py-6"
+                        />
                       )
                     : contributions?.map((c) => (
                   <a
@@ -634,14 +736,57 @@ const ProjectsBentoGrid: React.FC = () => {
             </div>
           ) : (
             selectedItem && (
-              <div className="flex flex-col gap-6">
-                <h2 id="project-modal-title" className="pr-24">
-                  {selectedItem.data.name}
-                </h2>
-                <TechStack techstack={selectedItem.data.techstack} />
-                <div className="prose max-w-none">
-                  <ProjectCardContent html={getProcessedContent(selectedItem.content || "")} />
-                </div>
+              <div onTouchStart={handleTouchStart} onTouchEnd={handleTouchEnd}>
+                <m.div
+                  key={selectedItem.id}
+                  className="flex flex-col gap-6"
+                  initial={navDirection ? { opacity: 0, x: navDirection * 16 } : false}
+                  animate={{ opacity: 1, x: 0 }}
+                  transition={{ duration: 0.2, ease: [0.2, 0.8, 0.2, 1] }}
+                >
+                  <h2 id="project-modal-title" className="pr-24">
+                    {selectedItem.data.name}
+                  </h2>
+                  <TechStack techstack={selectedItem.data.techstack} />
+                  <div className="prose max-w-none">
+                    <ProjectCardContent html={getProcessedContent(selectedItem.content || "")} />
+                  </div>
+                </m.div>
+                {prevProject && nextProject && (
+                  <nav
+                    aria-label="More projects"
+                    className="mt-8 pt-5 border-t border-[var(--border-subtle)] grid grid-cols-2 gap-3"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => goToProject(-1)}
+                      className="project-nav-btn group/nav text-left"
+                      aria-label={`Previous project: ${prevProject.data.name}`}
+                    >
+                      <span className="type-caption text-[var(--text-tertiary)] flex items-center gap-1">
+                        <ChevronLeft size={14} aria-hidden="true" />
+                        Previous
+                      </span>
+                      <span className="type-body-sm font-bold truncate group-hover/nav:text-[var(--accent)] transition-colors">
+                        {prevProject.data.name}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => goToProject(1)}
+                      className="project-nav-btn group/nav text-right items-end"
+                      aria-label={`Next project: ${nextProject.data.name}`}
+                    >
+                      <span className="type-caption text-[var(--text-tertiary)] flex items-center gap-1">
+                        Next
+                        <ChevronRight size={14} aria-hidden="true" />
+                      </span>
+                      <span className="type-body-sm font-bold truncate group-hover/nav:text-[var(--accent)] transition-colors">
+                        {nextProject.data.name}
+                      </span>
+                    </button>
+                  </nav>
+                )}
               </div>
             )
           )}

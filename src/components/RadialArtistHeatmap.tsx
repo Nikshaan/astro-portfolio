@@ -14,7 +14,9 @@ import type { RadialHeatmapPayload } from "../utils/radialHeatmapClient";
 import {
   readRadialHeatmapCache,
   subscribeRadialHeatmap,
+  retryMusicRadialHeatmap,
 } from "../utils/radialHeatmapClient";
+import LoadError from "./LoadError";
 import {
   YearlyScrobblesChartSkeletonInner,
   YearlyScrobblesLegendSkeleton,
@@ -399,6 +401,8 @@ export default memo(function RadialArtistHeatmap() {
         setError(null);
       } else if (snap.error) {
         setError(snap.error);
+      } else if (snap.loading) {
+        setError(null);
       }
       setLoading(snap.loading && !snap.data);
     });
@@ -829,9 +833,11 @@ export default memo(function RadialArtistHeatmap() {
       <div className="flex w-full flex-1 min-h-0 min-w-0 items-center justify-center overflow-hidden px-0 py-1 sm:p-2 lg:min-h-[250px] lg:p-3">
         <div ref={chartHostRef} className={chartInnerClass}>
           {showError ? (
-            <div className="flex h-full w-full items-center justify-center px-3 text-center type-body-sm text-[var(--text-tertiary)]">
-              Couldn't load listening history right now.
-            </div>
+            <LoadError
+              what="listening history"
+              onRetry={retryMusicRadialHeatmap}
+              className="h-full w-full px-3"
+            />
           ) : null}
           {showSkeleton ? <YearlyScrobblesChartSkeletonInner /> : null}
           {showEmpty ? (

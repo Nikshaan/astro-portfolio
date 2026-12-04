@@ -26,6 +26,25 @@ export const InfoTooltip: React.FC = () => {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const touchGestureRef = useRef(false);
+  const touchClearRef = useRef<number | null>(null);
+
+  const noteTouchGesture = useCallback(() => {
+    touchGestureRef.current = true;
+    if (touchClearRef.current) window.clearTimeout(touchClearRef.current);
+    touchClearRef.current = window.setTimeout(() => {
+      touchGestureRef.current = false;
+      touchClearRef.current = null;
+    }, 700);
+  }, []);
+
+  const isTouchUi = useCallback(() => {
+    if (touchGestureRef.current) return true;
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(hover: none), (pointer: coarse)").matches;
+  }, []);
 
   const updatePosition = useCallback(() => {
     const trigger = triggerRef.current;
@@ -129,6 +148,22 @@ export const InfoTooltip: React.FC = () => {
     setIsOpen((prev) => !prev);
   }, []);
 
+  const openFromHover = useCallback(() => {
+    if (isTouchUi()) return;
+    openTooltip();
+  }, [isTouchUi, openTooltip]);
+
+  const closeFromHover = useCallback(() => {
+    if (isTouchUi()) return;
+    scheduleClose();
+  }, [isTouchUi, scheduleClose]);
+
+  useEffect(() => {
+    return () => {
+      if (touchClearRef.current) window.clearTimeout(touchClearRef.current);
+    };
+  }, []);
+
   useIsomorphicLayoutEffect(() => {
     if (!isOpen) {
       setPlacement(null);
@@ -217,14 +252,19 @@ export const InfoTooltip: React.FC = () => {
         aria-label="How to read this chart"
         aria-describedby={isOpen ? "yearly-chart-info-tooltip" : undefined}
         aria-expanded={isOpen}
-        onClick={toggleTooltip}
-        onMouseEnter={openTooltip}
-        onMouseMove={() => {
-          if (!isOpen) openTooltip();
+        onPointerDown={(e) => {
+          if (e.pointerType !== "mouse") noteTouchGesture();
         }}
-        onMouseLeave={scheduleClose}
-        onFocus={openTooltip}
-        onBlur={scheduleClose}
+        onTouchStart={noteTouchGesture}
+        onClick={toggleTooltip}
+        onMouseEnter={openFromHover}
+        onMouseMove={() => {
+          if (isTouchUi() || isOpen) return;
+          openTooltip();
+        }}
+        onMouseLeave={closeFromHover}
+        onFocus={openFromHover}
+        onBlur={closeFromHover}
         className="cursor-pointer p-1 -mr-1 -mt-1 rounded-[var(--radius-control)] opacity-60 hover:opacity-100 focus-visible:opacity-100 transition-opacity shrink-0"
       >
         <Info className="w-4 h-4 text-[var(--text-tertiary)]" aria-hidden="true" />

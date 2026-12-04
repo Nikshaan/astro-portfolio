@@ -62,6 +62,7 @@ function validateGithub(data: unknown): GitHubAPIResponse {
 const resource = createLiveResource<GitHubAPIResponse>({
   key: PERSISTENT_CACHE_KEY,
   url: "api/github-contributions",
+  snapshotUrl: "api/snapshot/github-contributions.json",
   validate: validateGithub,
   isUsable: (response) =>
     !response.errors &&
@@ -87,4 +88,8 @@ export function subscribeGithubContributions(
   listener: Parameters<typeof resource.subscribe>[0],
 ): () => void {
   return resource.subscribe(listener);
+}
+
+export function retryGithubContributions(): void {
+  void resource.retry().catch(() => {});
 }

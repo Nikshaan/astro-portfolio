@@ -5,6 +5,7 @@ import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { lockPageScroll, unlockPageScroll } from "../../utils/pageScrollLock";
+import { useModalHistory } from "../../hooks/useModalHistory";
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -19,6 +20,8 @@ export interface BentoModalProps {
   contentRef?: React.RefObject<HTMLDivElement | null>;
   initialScrollTop?: number;
   headerActions?: React.ReactNode;
+  historyKey?: string;
+  stateId?: string;
   children: React.ReactNode;
 }
 
@@ -31,9 +34,12 @@ export default function BentoModal({
   contentRef,
   initialScrollTop = 0,
   headerActions,
+  historyKey,
+  stateId,
   children,
 }: BentoModalProps) {
   const trapRef = useFocusTrap(open);
+  useModalHistory(historyKey ?? null, open, onClose);
   const localContentRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = contentRef ?? localContentRef;
 
@@ -105,7 +111,7 @@ export default function BentoModal({
             data-bento-frozen=""
             role="dialog"
             aria-modal="true"
-            data-history-modal={activeLayoutId}
+            data-history-modal={stateId ?? activeLayoutId}
             aria-labelledby={activeTitleId}
             className={cn(
               "relative w-full max-w-2xl max-h-[80vh] overflow-hidden rounded-[var(--radius-card)] border shadow-2xl flex flex-col",

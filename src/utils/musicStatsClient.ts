@@ -59,6 +59,7 @@ function validateMusicStats(data: unknown): MusicStatsData {
 const resource = createLiveResource<MusicStatsData>({
   key: PERSISTENT_CACHE_KEY,
   url: "api/music-stats",
+  snapshotUrl: "api/snapshot/music-stats.json",
   validate: validateMusicStats,
   freshMs: FRESH_MS,
   staleAfterMs: CLIENT_STALE_MS,
@@ -87,4 +88,8 @@ export function subscribeMusicStats(
   listener: (snapshot: MusicStatsSnapshot) => void,
 ): () => void {
   return resource.subscribe(listener);
+}
+
+export function retryMusicStats(): void {
+  void resource.retry().catch(() => {});
 }

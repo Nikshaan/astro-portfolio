@@ -44,6 +44,7 @@ function validateRadial(data: unknown): RadialHeatmapPayload {
 const resource = createLiveResource<RadialHeatmapPayload>({
   key: PERSISTENT_CACHE_KEY,
   url: "api/music-radial-heatmap",
+  snapshotUrl: "api/snapshot/music-radial-heatmap.json",
   validate: validateRadial,
   freshMs: FRESH_MS,
   staleAfterMs: CLIENT_STALE_MS,
@@ -67,4 +68,8 @@ export function subscribeRadialHeatmap(
   listener: Parameters<typeof resource.subscribe>[0],
 ): () => void {
   return resource.subscribe(listener);
+}
+
+export function retryMusicRadialHeatmap(): void {
+  void resource.retry().catch(() => {});
 }
