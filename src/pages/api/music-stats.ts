@@ -1,34 +1,28 @@
 import type { APIRoute } from "astro";
 import {
-  LASTFM_API_KEY,
-  LASTFM_USERNAME,
+  LISTENBRAINZ_TOKEN,
+  LISTENBRAINZ_USERNAME,
   SPOTIFY_CLIENT_ID,
   SPOTIFY_CLIENT_SECRET,
 } from "astro:env/server";
 import { jsonResponse, keepAlive, logApiError } from "../../lib/apiResponse";
 import { ROUTE_CACHE_MS, USER_STATS_TTL_MS } from "../../lib/freshness";
 import {
-  assertLastFmOk,
+  artistMbid,
   dailyBuckets,
   effectiveFetchedAt,
   fetchWithRetry,
   getTimeline,
   istDayStartSec,
   listeningStreak,
+  LISTENBRAINZ_API,
   peekTimeline,
   topArtists,
   SECONDS_PER_DAY,
   type Timeline,
-} from "../../lib/lastfmTimeline";
+} from "../../lib/musicTimeline";
 
 export const prerender = false;
-
-interface LastFmUser {
-  playcount: string;
-  track_count: string;
-  artist_count: string;
-  album_count: string;
-}
 
 interface ArtistInfo {
   name: string;
@@ -57,15 +51,26 @@ interface MusicStatsResult {
 
 const SERVER_CACHE_MS = ROUTE_CACHE_MS;
 const LOOKUP_CACHE_MS = 6 * 60 * 60 * 1000;
+const TOTALS_TTL_MS = 60 * 60 * 1000;
 const TOP_ARTIST_COUNT = 5;
 const TOP_TAGS_PER_ARTIST = 3;
+
+const STAT_TOTALS = [
+  ["recordings", "total_recording_count"],
+  ["artists", "total_artist_count"],
+  ["release-groups", "total_release_group_count"],
+] as const;
 
 let cache: {
   data: MusicStatsResult;
   timestamp: number;
   fetchedAt: number;
 } | null = null;
-let userStatsCache: { value: number[]; timestamp: number } | null = null;
+let userStats: { value: number[]; countAt: number; totalsAt: number } = {
+  value: [0, 0, 0, 0],
+  countAt: 0,
+  totalsAt: 0,
+};
 const tagCache = new Map<string, { tags: GenreEntry[]; timestamp: number }>();
 const imageCache = new Map<string, { url: string; timestamp: number }>();
 let spotifyToken: { value: string; expiresAt: number } | null = null;
@@ -81,73 +86,162 @@ function respond(
   return jsonResponse(data, { status, cacheStatus, fetchedAt, cdn });
 }
 
-async function fetchUserStats(
+function userPath(username: string): string {
+  return `${LISTENBRAINZ_API}/user/${encodeURIComponent(username)}`;
+}
+
+async function fetchListenCount(
   username: string,
-  apiKey: string,
-): Promise<number[]> {
-  const now = Date.now();
-  if (userStatsCache && now - userStatsCache.timestamp < USER_STATS_TTL_MS) {
-    return userStatsCache.value;
-  }
+  token: string,
+): Promise<number | null> {
+  const res = await fetchWithRetry(`${userPath(username)}/listen-count`, token);
+  const json = await res.json();
+  const count = Number(json?.payload?.count);
+  return Number.isFinite(count) ? count : null;
+}
+
+async function fetchStatTotal(
+  username: string,
+  token: string,
+  entity: string,
+  field: string,
+): Promise<number | null> {
+  const res = await fetchWithRetry(
+    `${LISTENBRAINZ_API}/stats/user/${encodeURIComponent(username)}/${entity}?range=all_time&count=1`,
+    token,
+  );
+  if (res.status === 204) return null;
+  const json = await res.json();
+  const total = Number(json?.payload?.[field]);
+  return Number.isFinite(total) ? total : null;
+}
+
+async function settle(
+  stage: string,
+  task: Promise<number | null>,
+): Promise<number | null | undefined> {
   try {
-    const url = `https://ws.audioscrobbler.com/2.0/?method=user.getinfo&user=${encodeURIComponent(username)}&api_key=${apiKey}&format=json`;
-    const response = await fetchWithRetry(url);
-    const data = await response.json();
-    assertLastFmOk(data);
-    const user = data?.user as LastFmUser | undefined;
-    const value = [
-      parseInt(user?.playcount || "0", 10),
-      parseInt(user?.track_count || "0", 10),
-      parseInt(user?.artist_count || "0", 10),
-      parseInt(user?.album_count || "0", 10),
-    ];
-    userStatsCache = { value, timestamp: now };
-    return value;
+    return await task;
   } catch (error) {
-    logApiError("music-stats", "user.getinfo", error);
-    return userStatsCache?.value ?? cache?.data.upperStatsArray ?? [0, 0, 0, 0];
+    logApiError("music-stats", stage, error);
+    return undefined;
   }
 }
 
-async function fetchArtistTags(
-  artist: string,
-  apiKey: string,
-): Promise<GenreEntry[]> {
-  const key = artist.toLowerCase();
-  const hit = tagCache.get(key);
-  if (hit && Date.now() - hit.timestamp < LOOKUP_CACHE_MS) return hit.tags;
+async function fetchUserStats(
+  username: string,
+  token: string,
+): Promise<number[]> {
+  const now = Date.now();
+  const needCount = now - userStats.countAt >= USER_STATS_TTL_MS;
+  const needTotals = now - userStats.totalsAt >= TOTALS_TTL_MS;
+  if (!needCount && !needTotals) return userStats.value;
 
-  try {
-    const url = `https://ws.audioscrobbler.com/2.0/?method=artist.gettoptags&artist=${encodeURIComponent(artist)}&api_key=${apiKey}&format=json`;
-    const res = await fetchWithRetry(url);
-    const json = await res.json();
-    assertLastFmOk(json);
-    const raw = json?.toptags?.tag;
-    const list = (Array.isArray(raw) ? raw : raw ? [raw] : []) as {
-      name?: string;
-      count?: number;
-    }[];
-    const tags = list.slice(0, TOP_TAGS_PER_ARTIST).map((t) => ({
-      genre: String(t?.name ?? "").toLowerCase(),
-      count: Number(t?.count ?? 0),
+  const [count, ...totals] = await Promise.all([
+    needCount
+      ? settle("listen-count", fetchListenCount(username, token))
+      : Promise.resolve(undefined),
+    ...STAT_TOTALS.map(([entity, field]) =>
+      needTotals
+        ? settle(`stats/${entity}`, fetchStatTotal(username, token, entity, field))
+        : Promise.resolve(undefined),
+    ),
+  ]);
+
+  const value = [...userStats.value];
+  if (typeof count === "number") value[0] = count;
+  totals.forEach((total, i) => {
+    if (typeof total === "number") value[i + 1] = total;
+  });
+
+  userStats = {
+    value,
+    countAt: typeof count === "number" ? now : userStats.countAt,
+    totalsAt:
+      needTotals && totals.every((t) => t !== undefined)
+        ? now
+        : userStats.totalsAt,
+  };
+  return value;
+}
+
+interface RawTag {
+  tag?: unknown;
+  count?: unknown;
+  genre_mbid?: unknown;
+}
+
+function pickTags(raw: unknown): GenreEntry[] {
+  const list = (Array.isArray(raw) ? raw : []) as RawTag[];
+  const genres = list.filter(
+    (t) =>
+      t?.genre_mbid &&
+      typeof t?.tag === "string" &&
+      t.tag.trim() !== "" &&
+      Number(t?.count) > 0,
+  );
+  return [...genres]
+    .sort((a, b) => Number(b.count) - Number(a.count))
+    .slice(0, TOP_TAGS_PER_ARTIST)
+    .map((t) => ({
+      genre: String(t.tag).trim().toLowerCase(),
+      count: Number(t.count),
     }));
-    tagCache.set(key, { tags, timestamp: Date.now() });
-    return tags;
-  } catch (error) {
-    logApiError("music-stats", "artist.gettoptags", error);
-    return hit?.tags ?? [];
+}
+
+async function loadArtistTags(
+  mbids: string[],
+  token: string,
+): Promise<Map<string, GenreEntry[]>> {
+  const now = Date.now();
+  const missing = mbids.filter((id) => {
+    const hit = tagCache.get(id);
+    return !hit || now - hit.timestamp >= LOOKUP_CACHE_MS;
+  });
+
+  if (missing.length) {
+    try {
+      const res = await fetchWithRetry(
+        `${LISTENBRAINZ_API}/metadata/artist/?artist_mbids=${missing
+          .map(encodeURIComponent)
+          .join(",")}&inc=tag`,
+        token,
+      );
+      const json = await res.json();
+      const list = (Array.isArray(json) ? json : []) as {
+        artist_mbid?: unknown;
+        tag?: { artist?: unknown };
+      }[];
+      const seen = new Set<string>();
+      for (const item of list) {
+        const id = String(item?.artist_mbid ?? "");
+        if (!id) continue;
+        tagCache.set(id, { tags: pickTags(item?.tag?.artist), timestamp: now });
+        seen.add(id);
+      }
+      for (const id of missing) {
+        if (!seen.has(id)) tagCache.set(id, { tags: [], timestamp: now });
+      }
+    } catch (error) {
+      logApiError("music-stats", "metadata/artist", error);
+    }
   }
+
+  return new Map(mbids.map((id) => [id, tagCache.get(id)?.tags ?? []]));
 }
 
 async function buildGenreData(
   artists: ArtistInfo[],
-  apiKey: string,
+  token: string,
 ): Promise<GenreEntry[]> {
   if (!artists.length) return cache?.data.genreData ?? [];
 
-  const perArtist = await Promise.all(
-    artists.map((a) => fetchArtistTags(a.name, apiKey)),
+  const ids = artists.map((a) => artistMbid(a.name) ?? "");
+  const tagsById = await loadArtistTags(
+    [...new Set(ids.filter(Boolean))],
+    token,
   );
+  const perArtist = ids.map((id) => (id ? (tagsById.get(id) ?? []) : []));
 
   const aggregated = new Map<string, number>();
   artists.forEach((artist, i) => {
@@ -228,7 +322,7 @@ async function fetchArtistImage(
 
 async function buildStats(
   timeline: Timeline,
-  apiKey: string,
+  token: string,
   spotifyClientId: string,
   spotifyClientSecret: string,
   userStatsPromise: Promise<number[]>,
@@ -247,7 +341,7 @@ async function buildStats(
 
   const [upperStatsArray, genreData, topArtistImageUrl] = await Promise.all([
     userStatsPromise,
-    buildGenreData(artistsInfo, apiKey),
+    buildGenreData(artistsInfo, token),
     fetchArtistImage(topArtistName, spotifyClientId, spotifyClientSecret),
   ]);
 
@@ -265,15 +359,16 @@ async function buildStats(
 let pendingRequest: Promise<MusicStatsResult> | null = null;
 
 export const GET: APIRoute = async () => {
-  if (!LASTFM_API_KEY || !LASTFM_USERNAME) {
+  if (!LISTENBRAINZ_USERNAME) {
     return respond(
-      { error: "Last.fm credentials not configured" },
+      { error: "ListenBrainz username not configured" },
       "ERROR",
       0,
       500,
     );
   }
 
+  const token = LISTENBRAINZ_TOKEN ?? "";
   const now = Date.now();
   const anchorSec = Math.floor(now / 1000);
   const cacheAge = cache ? now - cache.timestamp : Number.POSITIVE_INFINITY;
@@ -290,15 +385,15 @@ export const GET: APIRoute = async () => {
   }
 
   const execute = async (): Promise<MusicStatsResult> => {
-    const userStatsPromise = fetchUserStats(LASTFM_USERNAME, LASTFM_API_KEY);
+    const userStatsPromise = fetchUserStats(LISTENBRAINZ_USERNAME, token);
     const timeline = await getTimeline(
-      LASTFM_USERNAME,
-      LASTFM_API_KEY,
+      LISTENBRAINZ_USERNAME,
+      token,
       anchorSec,
     );
     const data = await buildStats(
       timeline,
-      LASTFM_API_KEY,
+      token,
       SPOTIFY_CLIENT_ID ?? "",
       SPOTIFY_CLIENT_SECRET ?? "",
       userStatsPromise,
@@ -334,12 +429,12 @@ export const GET: APIRoute = async () => {
     if (fallback) {
       try {
         const userStatsPromise = fetchUserStats(
-          LASTFM_USERNAME,
-          LASTFM_API_KEY,
+          LISTENBRAINZ_USERNAME,
+          token,
         );
         const data = await buildStats(
           fallback,
-          LASTFM_API_KEY,
+          token,
           SPOTIFY_CLIENT_ID ?? "",
           SPOTIFY_CLIENT_SECRET ?? "",
           userStatsPromise,

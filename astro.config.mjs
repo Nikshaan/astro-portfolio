@@ -170,8 +170,15 @@ export default defineConfig({
     schema: {
       GH_TOKEN: envField.string({ context: "server", access: "secret" }),
       GH_USERNAME: envField.string({ context: "server", access: "secret" }),
-      LASTFM_API_KEY: envField.string({ context: "server", access: "secret" }),
-      LASTFM_USERNAME: envField.string({ context: "server", access: "secret" }),
+      LISTENBRAINZ_USERNAME: envField.string({
+        context: "server",
+        access: "secret",
+      }),
+      LISTENBRAINZ_TOKEN: envField.string({
+        context: "server",
+        access: "secret",
+        optional: true,
+      }),
       SPOTIFY_CLIENT_ID: envField.string({
         context: "server",
         access: "secret",

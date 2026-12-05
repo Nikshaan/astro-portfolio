@@ -68,6 +68,6 @@ jobs:
         env:
           MUSIC_API_URL: https://nikshaan.dev/api/music-stats
           RADIAL_API_URL: https://nikshaan.dev/api/music-radial-heatmap
-          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
-          LASTFM_USERNAME: ${{ secrets.LASTFM_USERNAME }}
+          LISTENBRAINZ_USERNAME: ${{ secrets.LISTENBRAINZ_USERNAME }}
+          LISTENBRAINZ_TOKEN: ${{ secrets.LISTENBRAINZ_TOKEN }}
         run: node scripts/verify-music-sync.mjs

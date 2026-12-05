@@ -1,4 +1,4 @@
-import snapshotData from "../generated/lastfmSnapshot.json";
+import snapshotData from "../generated/musicSnapshot.json";
 import { TIMELINE_TTL_MS } from "./freshness";
 
 export interface Scrobble {
@@ -15,10 +15,15 @@ export interface Timeline {
 
 interface SnapshotFile {
   artists: string[];
+  artistMbids?: string[];
   scrobbles: [number, number][];
   fromSec: number;
   toSec: number;
   generatedAt: number;
+}
+
+interface Listen extends Scrobble {
+  mbid: string;
 }
 
 const snapshot = snapshotData as SnapshotFile;
@@ -29,9 +34,11 @@ export function effectiveFetchedAt(timeline: Timeline): number {
   return timeline.fetchedAt > 0 ? timeline.fetchedAt : SNAPSHOT_GENERATED_AT;
 }
 
-const PAGE_SIZE = 500;
-const MAX_PAGES = 40;
-const FETCH_CONCURRENCY = 4;
+export const LISTENBRAINZ_API = "https://api.listenbrainz.org/1";
+const USER_AGENT = "nikshaan.dev-portfolio/1.0 ( https://nikshaan.dev )";
+
+const PAGE_SIZE = 1000;
+const MAX_PAGES = 25;
 const REQUEST_TIMEOUT_MS = 8000;
 const MAX_RATE_LIMIT_RETRIES = 3;
 const MAX_RATE_LIMIT_WAIT_MS = 15_000;
@@ -43,37 +50,32 @@ export const OVERLAP_SEC = 2 * SECONDS_PER_DAY;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let next = 0;
-
-  async function worker(): Promise<void> {
-    while (next < items.length) {
-      const i = next++;
-      results[i] = await fn(items[i]);
-    }
-  }
-
-  await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, () => worker()),
-  );
-  return results;
-}
-
 class NonRetryableError extends Error {}
 
-function redactUrl(url: string): string {
-  return url.replace(/([?&]api_key=)[^&]*/gi, "$1[REDACTED]");
+function rateLimitWaitSec(response: Response): number {
+  const raw =
+    response.headers.get("X-RateLimit-Reset-In") ||
+    response.headers.get("Retry-After") ||
+    "3";
+  const sec = parseInt(raw, 10);
+  return Number.isFinite(sec) && sec > 0 ? sec : 3;
+}
+
+function isJson(response: Response): boolean {
+  return (response.headers.get("Content-Type") ?? "").includes("json");
 }
 
 export async function fetchWithRetry(
   url: string,
+  token?: string,
   maxRetries = 3,
 ): Promise<Response> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "User-Agent": USER_AGENT,
+  };
+  if (token) headers.Authorization = `Token ${token}`;
+
   let lastError: unknown = null;
   let rateLimitRetries = 0;
   let rateLimitWaitMs = 0;
@@ -88,7 +90,7 @@ export async function fetchWithRetry(
     try {
       const response = await fetch(url, {
         signal: controller.signal,
-        headers: { "User-Agent": "AstroPortfolio/1.0" },
+        headers,
       });
       clearTimeout(timeoutId);
 
@@ -101,12 +103,8 @@ export async function fetchWithRetry(
             "HTTP 429: rate limit retry budget exhausted",
           );
         }
-        const retryAfterSec = parseInt(
-          response.headers.get("Retry-After") || "3",
-          10,
-        );
         const waitMs = Math.min(
-          retryAfterSec * 1000,
+          rateLimitWaitSec(response) * 1000,
           MAX_RATE_LIMIT_WAIT_MS - rateLimitWaitMs,
         );
         rateLimitRetries++;
@@ -115,15 +113,21 @@ export async function fetchWithRetry(
         attempt--;
         continue;
       }
-      if (response.ok) return response;
-      if (response.status >= 400 && response.status < 500) {
+      if (response.ok) {
+        if (response.status === 204 || isJson(response)) return response;
+        lastError = new Error(
+          `Non-JSON response (${response.headers.get("Content-Type") ?? "unknown"})`,
+        );
+        await response.body?.cancel();
+      } else if (response.status >= 400 && response.status < 500) {
         throw new NonRetryableError(`HTTP ${response.status}`);
+      } else {
+        lastError = new Error(`Unexpected HTTP status ${response.status}`);
       }
-      lastError = new Error(`Unexpected HTTP status ${response.status}`);
     } catch (err) {
       clearTimeout(timeoutId);
       if (err instanceof NonRetryableError) {
-        throw new Error(`Request failed for ${redactUrl(url)}: ${err.message}`);
+        throw new Error(`Request failed for ${url}: ${err.message}`);
       }
       lastError = err;
       if (attempt === maxRetries - 1) break;
@@ -132,108 +136,116 @@ export async function fetchWithRetry(
     await sleep(Math.min(1000 * Math.pow(2, attempt), 4000));
   }
 
-  throw new Error(
-    `Max retries exceeded for ${redactUrl(url)}: ${String(lastError)}`,
-  );
+  throw new Error(`Max retries exceeded for ${url}: ${String(lastError)}`);
 }
 
-export function assertLastFmOk(json: unknown): void {
-  const body = json as { error?: unknown; message?: unknown } | null;
-  if (body && typeof body === "object" && body.error != null) {
-    throw new Error(
-      `Last.fm error ${String(body.error)}: ${String(body.message ?? "")}`,
-    );
-  }
-}
-
-function recentTracksUrl(
-  username: string,
-  apiKey: string,
-  fromSec: number,
-  toSec: number,
-  limit: number,
-  page: number,
-): string {
+function listensUrl(username: string, maxTs: number): string {
   return (
-    `https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks` +
-    `&user=${encodeURIComponent(username)}&from=${fromSec}&to=${toSec}` +
-    `&limit=${limit}&page=${page}&api_key=${apiKey}&format=json`
+    `${LISTENBRAINZ_API}/user/${encodeURIComponent(username)}/listens` +
+    `?count=${PAGE_SIZE}&max_ts=${maxTs}`
   );
 }
 
-function parseTracks(raw: unknown): Scrobble[] {
-  const root = raw as {
-    recenttracks?: { track?: unknown };
-  } | null;
-  const list = root?.recenttracks?.track;
-  const arr = Array.isArray(list) ? list : list ? [list] : [];
+interface ListenMeta {
+  artist_name?: string;
+  additional_info?: { artist_names?: unknown; artist_mbids?: unknown };
+  mbid_mapping?: {
+    artists?: { artist_mbid?: string }[];
+    artist_mbids?: string[];
+  };
+}
 
-  const out: Scrobble[] = [];
-  for (const t of arr as {
-    "@attr"?: { nowplaying?: string };
-    date?: { uts?: string };
-    artist?: { "#text"?: string; name?: string };
-  }[]) {
-    if (t?.["@attr"]?.nowplaying) continue;
-    const name = (t?.artist?.["#text"] ?? t?.artist?.name ?? "").trim();
-    const uts = t?.date?.uts;
-    if (!name || !uts) continue;
-    const ts = parseInt(uts, 10);
+function listenArtist(meta: ListenMeta | undefined): string {
+  const names = meta?.additional_info?.artist_names;
+  const first =
+    Array.isArray(names) && typeof names[0] === "string" ? names[0].trim() : "";
+  return first || String(meta?.artist_name ?? "").trim();
+}
+
+function listenArtistMbid(meta: ListenMeta | undefined): string {
+  const mapping = meta?.mbid_mapping;
+  const extra = meta?.additional_info?.artist_mbids;
+  const id =
+    mapping?.artists?.[0]?.artist_mbid ??
+    mapping?.artist_mbids?.[0] ??
+    (Array.isArray(extra) ? extra[0] : undefined) ??
+    "";
+  return typeof id === "string" ? id : "";
+}
+
+function parsePage(raw: unknown): {
+  listens: Listen[];
+  rawCount: number;
+  oldestTs: number;
+} {
+  const root = raw as { payload?: { listens?: unknown } } | null;
+  const list = Array.isArray(root?.payload?.listens)
+    ? (root.payload.listens as {
+        listened_at?: unknown;
+        track_metadata?: ListenMeta;
+      }[])
+    : [];
+
+  const listens: Listen[] = [];
+  let oldestTs = Number.POSITIVE_INFINITY;
+  for (const l of list) {
+    const ts = Number(l?.listened_at);
     if (!Number.isFinite(ts)) continue;
-    out.push({ ts, artist: name });
+    if (ts < oldestTs) oldestTs = ts;
+    const artist = listenArtist(l?.track_metadata);
+    if (!artist) continue;
+    listens.push({ ts, artist, mbid: listenArtistMbid(l?.track_metadata) });
   }
-  return out;
+  return { listens, rawCount: list.length, oldestTs };
+}
+
+const artistMbids = new Map<string, string>();
+
+function rememberMbid(artist: string, mbid: string): void {
+  if (mbid) artistMbids.set(artist.toLowerCase(), mbid);
+}
+
+export function artistMbid(name: string): string | undefined {
+  return artistMbids.get(name.toLowerCase());
 }
 
 async function fetchRangeOrThrow(
   username: string,
-  apiKey: string,
+  token: string,
   fromSec: number,
   toSec: number,
 ): Promise<Scrobble[]> {
-  const probe = await fetchWithRetry(
-    recentTracksUrl(username, apiKey, fromSec, toSec, 1, 1),
-  );
-  const probeJson = await probe.json();
-  assertLastFmOk(probeJson);
-  const total = parseInt(
-    String(probeJson?.recenttracks?.["@attr"]?.total ?? "0"),
-    10,
-  );
+  const scrobbles: Scrobble[] = [];
+  let maxTs = toSec + 1;
 
-  if (!Number.isFinite(total) || total <= 0) return [];
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const res = await fetchWithRetry(listensUrl(username, maxTs), token);
+    const { listens, rawCount, oldestTs } = parsePage(await res.json());
 
-  if (total > PAGE_SIZE * MAX_PAGES) {
-    console.warn(
-      JSON.stringify({
-        scope: "lastfm-timeline",
-        msg: "scrobble count exceeds fetch cap; oldest scrobbles in range are dropped",
-        total,
-        cap: PAGE_SIZE * MAX_PAGES,
-      }),
-    );
+    for (const l of listens) {
+      if (l.ts < fromSec || l.ts > toSec) continue;
+      rememberMbid(l.artist, l.mbid);
+      scrobbles.push({ ts: l.ts, artist: l.artist });
+    }
+
+    if (
+      rawCount < PAGE_SIZE ||
+      !Number.isFinite(oldestTs) ||
+      oldestTs < fromSec
+    ) {
+      return scrobbles.sort((a, b) => a.ts - b.ts);
+    }
+    maxTs = oldestTs;
   }
 
-  const pages = Math.min(Math.ceil(total / PAGE_SIZE), MAX_PAGES);
-  const pageNumbers = Array.from({ length: pages }, (_, i) => i + 1);
-  const responses = await mapWithConcurrency(
-    pageNumbers,
-    FETCH_CONCURRENCY,
-    (page) =>
-      fetchWithRetry(
-        recentTracksUrl(username, apiKey, fromSec, toSec, PAGE_SIZE, page),
-      )
-        .then((r) => r.json())
-        .then((json) => {
-          assertLastFmOk(json);
-          return json;
-        }),
+  console.warn(
+    JSON.stringify({
+      scope: "music-timeline",
+      msg: "listen count exceeds fetch cap; oldest listens in range are dropped",
+      cap: PAGE_SIZE * MAX_PAGES,
+    }),
   );
-
-  const scrobbles: Scrobble[] = [];
-  for (const json of responses) scrobbles.push(...parseTracks(json));
-  scrobbles.sort((a, b) => a.ts - b.ts);
-  return scrobbles;
+  return scrobbles.sort((a, b) => a.ts - b.ts);
 }
 
 interface TimelineState {
@@ -243,6 +255,9 @@ interface TimelineState {
 }
 
 function decodeSnapshot(): TimelineState {
+  snapshot.artists.forEach((name, i) =>
+    rememberMbid(name, snapshot.artistMbids?.[i] ?? ""),
+  );
   const scrobbles: Scrobble[] = snapshot.scrobbles.map(([ts, idx]) => ({
     ts,
     artist: snapshot.artists[idx] ?? "",
@@ -267,7 +282,7 @@ function toTimeline(s: TimelineState, anchorSec: number): Timeline {
 
 async function refresh(
   username: string,
-  apiKey: string,
+  token: string,
   anchorSec: number,
   base: TimelineState,
 ): Promise<TimelineState> {
@@ -288,7 +303,7 @@ async function refresh(
     };
   }
 
-  const delta = await fetchRangeOrThrow(username, apiKey, fromSec, upToSec);
+  const delta = await fetchRangeOrThrow(username, token, fromSec, upToSec);
   const keptBase = needsFullFetch
     ? []
     : base.scrobbles.filter((s) => s.ts >= cutoffSec && s.ts < fromSec);
@@ -307,7 +322,7 @@ export function peekTimeline(): Timeline | null {
 
 export async function getTimeline(
   username: string,
-  apiKey: string,
+  token: string,
   anchorSec: number,
   options?: { force?: boolean },
 ): Promise<Timeline> {
@@ -329,7 +344,7 @@ export async function getTimeline(
   }
 
   const base = state;
-  const run = refresh(username, apiKey, anchorSec, base).then((s) => {
+  const run = refresh(username, token, anchorSec, base).then((s) => {
     state = s;
     return s;
   });

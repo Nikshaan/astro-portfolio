@@ -1,5 +1,5 @@
 import type { APIRoute } from "astro";
-import { LASTFM_API_KEY, LASTFM_USERNAME } from "astro:env/server";
+import { LISTENBRAINZ_TOKEN, LISTENBRAINZ_USERNAME } from "astro:env/server";
 import { jsonResponse, keepAlive, logApiError } from "../../lib/apiResponse";
 import { ROUTE_CACHE_MS } from "../../lib/freshness";
 import {
@@ -11,7 +11,7 @@ import {
   weeklyPlayMatrix,
   type HeatmapWeek,
   type Timeline,
-} from "../../lib/lastfmTimeline";
+} from "../../lib/musicTimeline";
 
 export const prerender = false;
 
@@ -63,9 +63,9 @@ function buildResult(timeline: Timeline, nowMs: number): RadialHeatmapResult {
 let pendingRequest: Promise<RadialHeatmapResult> | null = null;
 
 export const GET: APIRoute = async () => {
-  if (!LASTFM_API_KEY || !LASTFM_USERNAME) {
+  if (!LISTENBRAINZ_USERNAME) {
     return respond(
-      { error: "Last.fm credentials not configured" },
+      { error: "ListenBrainz username not configured" },
       "ERROR",
       0,
       500,
@@ -89,8 +89,8 @@ export const GET: APIRoute = async () => {
 
   const execute = async (): Promise<RadialHeatmapResult> => {
     const timeline = await getTimeline(
-      LASTFM_USERNAME,
-      LASTFM_API_KEY,
+      LISTENBRAINZ_USERNAME,
+      LISTENBRAINZ_TOKEN ?? "",
       anchorSec,
     );
     const data = buildResult(timeline, now);

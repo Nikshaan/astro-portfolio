@@ -1,20 +1,21 @@
-const USERNAME = process.env.LASTFM_USERNAME || "";
-const API_KEY = process.env.LASTFM_API_KEY || "";
+import { fetchListensRange } from "./lib/listenbrainz.mjs";
+
+const USERNAME = process.env.LISTENBRAINZ_USERNAME || "";
+const TOKEN = process.env.LISTENBRAINZ_TOKEN || "";
 const STATS_URL =
   process.env.MUSIC_API_URL || "https://nikshaan.dev/api/music-stats";
 const RADIAL_URL =
   process.env.RADIAL_API_URL ||
   STATS_URL.replace(/music-stats$/, "music-radial-heatmap");
 
-if (!USERNAME || !API_KEY) {
-  console.error("ERROR: LASTFM_USERNAME and LASTFM_API_KEY must be set");
+if (!USERNAME) {
+  console.error("ERROR: LISTENBRAINZ_USERNAME must be set");
   process.exit(1);
 }
 
 const GRACE_SEC = Number(process.env.SYNC_GRACE_SEC || 8 * 60);
 const CHECK_DAYS = 3;
 const REQUEST_TIMEOUT_MS = 15_000;
-const MAX_PAGES = 10;
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 const DAY_SEC = 86_400;
 const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -69,31 +70,6 @@ async function fetchApi(url) {
   };
 }
 
-async function fetchLastFmScrobbles(fromSec, toSec) {
-  const out = [];
-  let totalPages = 1;
-  for (let page = 1; page <= totalPages && page <= MAX_PAGES; page++) {
-    const url =
-      `https://ws.audioscrobbler.com/2.0/?method=user.getrecenttracks` +
-      `&user=${encodeURIComponent(USERNAME)}&from=${fromSec}&to=${toSec}` +
-      `&limit=200&page=${page}&api_key=${API_KEY}&format=json`;
-    const json = await (await fetchWithRetry(url)).json();
-    totalPages = parseInt(
-      String(json?.recenttracks?.["@attr"]?.totalPages ?? "1"),
-      10,
-    );
-    const raw = json?.recenttracks?.track;
-    const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
-    for (const t of list) {
-      if (t?.["@attr"]?.nowplaying) continue;
-      const ts = parseInt(t?.date?.uts, 10);
-      const artist = String(t?.artist?.["#text"] ?? t?.artist?.name ?? "").trim();
-      if (Number.isFinite(ts) && artist) out.push({ ts, artist });
-    }
-  }
-  return out;
-}
-
 const nowMs = Date.now();
 const nowSec = Math.floor(nowMs / 1000);
 const cutoffSec = nowSec - GRACE_SEC;
@@ -119,7 +95,7 @@ const fromSec = Math.min(
   todayStart - (CHECK_DAYS - 1) * DAY_SEC,
   currentWeek.from,
 );
-const scrobbles = await fetchLastFmScrobbles(fromSec, cutoffSec);
+const scrobbles = await fetchListensRange(USERNAME, TOKEN, fromSec, cutoffSec);
 
 console.log(
   `stats:  cache=${stats.cacheStatus} fetchedAt=${
@@ -132,7 +108,7 @@ console.log(
   }`,
 );
 console.log(
-  `Last.fm scrobbles considered: ${scrobbles.length} (older than ${Math.round(
+  `ListenBrainz listens considered: ${scrobbles.length} (older than ${Math.round(
     GRACE_SEC / 60,
   )} min)`,
 );
@@ -151,10 +127,10 @@ for (let i = 0; i < CHECK_DAYS; i++) {
     continue;
   }
   const actual = apiByLabel.get(label);
-  console.log(`stats ${label}: Last.fm ${expected} | API ${actual}`);
+  console.log(`stats ${label}: ListenBrainz ${expected} | API ${actual}`);
   if (actual < expected) {
     errors.push(
-      `music-stats ${label}: API has ${actual}, Last.fm has ${expected} (lag ${expected - actual})`,
+      `music-stats ${label}: API has ${actual}, ListenBrainz has ${expected} (lag ${expected - actual})`,
     );
   }
 }
@@ -172,7 +148,7 @@ for (const artist of radialArtists) {
   const expected = expectedByArtist.get(String(artist.name).toLowerCase()) ?? 0;
   if (actual < expected) {
     errors.push(
-      `radial "${artist.name}": API has ${actual} this week, Last.fm has ${expected}`,
+      `radial "${artist.name}": API has ${actual} this week, ListenBrainz has ${expected}`,
     );
   }
 }
@@ -185,4 +161,4 @@ if (errors.length > 0) {
   process.exit(1);
 }
 
-console.log("Music stats and radial heatmap are in sync with Last.fm.");
+console.log("Music stats and radial heatmap are in sync with ListenBrainz.");
