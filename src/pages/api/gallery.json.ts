@@ -29,15 +29,26 @@ export const GET: APIRoute = async () => {
         const imageModule = module;
         if (!imageModule.default) return null;
 
-        const optimizedFull = await getImage({
-          src: imageModule.default,
-          width: 1200,
-          quality: 85,
-          format: "webp",
-        });
+        const [optimizedFull, thumb] = await Promise.all([
+          getImage({
+            src: imageModule.default,
+            width: 1200,
+            quality: 85,
+            format: "webp",
+          }),
+          getImage({
+            src: imageModule.default,
+            width: 192,
+            height: 144,
+            fit: "cover",
+            quality: 65,
+            format: "webp",
+          }),
+        ]);
 
         return {
           src: optimizedFull.src,
+          thumb: thumb.src,
           width: optimizedFull.attributes.width,
           height: optimizedFull.attributes.height,
           title: photoTitles[photoNumber] || `Photo ${photoNumber}`,

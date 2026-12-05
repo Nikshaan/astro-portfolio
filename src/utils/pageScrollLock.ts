@@ -1,16 +1,32 @@
+let gutterSupport: boolean | null = null;
+
+export function hasStableScrollbarGutter(): boolean {
+  if (gutterSupport === null) {
+    gutterSupport =
+      typeof CSS !== "undefined" &&
+      typeof CSS.supports === "function" &&
+      CSS.supports("scrollbar-gutter", "stable");
+  }
+  return gutterSupport;
+}
+
 export function lockPageScroll(): void {
   const root = document.documentElement;
-  root.style.setProperty(
-    "--scrollbar-width",
-    `${window.innerWidth - root.clientWidth}px`,
-  );
+  if (!hasStableScrollbarGutter()) {
+    root.style.setProperty(
+      "--scrollbar-width",
+      `${window.innerWidth - root.clientWidth}px`,
+    );
+    document.body.style.paddingRight = "var(--scrollbar-width, 0px)";
+  }
   root.style.overflow = "hidden";
-  document.body.style.paddingRight = "var(--scrollbar-width, 0px)";
 }
 
 export function unlockPageScroll(): void {
   const root = document.documentElement;
   root.style.overflow = "";
-  document.body.style.paddingRight = "";
-  root.style.removeProperty("--scrollbar-width");
+  if (!hasStableScrollbarGutter()) {
+    document.body.style.paddingRight = "";
+    root.style.removeProperty("--scrollbar-width");
+  }
 }

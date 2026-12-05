@@ -25,18 +25,28 @@ import {
 } from "./bentoCardMotion";
 import useIsLightTheme from "../hooks/useTheme";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { modalKeyFromHash, useHashModalOpen, useModalHistory } from "../hooks/useModalHistory";
+
+const MAP_HISTORY_KEY = "travel-map";
 import { lockPageScroll, unlockPageScroll } from "../utils/pageScrollLock";
 import { IndiaMapPlaceholder } from "./Placeholder";
+import type { VisitedPlace } from "../data/visitedPlaces";
+import { isSlowConnection } from "../utils/networkAware";
+import {
+  isFancyboxOpen,
+  loadFancybox,
+  openFancyboxGallery,
+} from "../utils/fancybox";
+import { clusterPins, type PinCluster, type ProjectedPlace } from "./map/clusterPins";
+import PlaceDeck, { type DeckTarget } from "./map/PlaceDeck";
+import { getCachedMapPhotos, loadMapPhotos, warmThumbs } from "./map/mapPhotos";
+import type { MapPhotoIndex } from "./map/mapPhotoTypes";
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-export interface VisitedPlace {
-  name: string;
-  lat: number;
-  lng: number;
-}
+export type { VisitedPlace };
 
 interface IndiaMapCardProps {
   visitedPlaces?: VisitedPlace[];
@@ -176,6 +186,10 @@ const IndiaMapRegions = memo(function IndiaMapRegions({
   );
 });
 
+const PIN_RADIUS_PX = 6;
+const WARM_RADIUS_PX = 90;
+const DECK_CLOSE_DELAY = 220;
+
 const IndiaMapModalMap = memo(function IndiaMapModalMap({
   loading,
   baseMap,
@@ -183,9 +197,6 @@ const IndiaMapModalMap = memo(function IndiaMapModalMap({
   expandedScale,
   isLightTheme,
   visitedPlaces,
-  hoveredPlace,
-  setHoveredPlace,
-  setTooltipPos,
   svgRef,
 }: {
   loading: boolean;
@@ -198,18 +209,257 @@ const IndiaMapModalMap = memo(function IndiaMapModalMap({
   expandedScale: number;
   isLightTheme: boolean;
   visitedPlaces: VisitedPlace[];
-  hoveredPlace: VisitedPlace | null;
-  setHoveredPlace: (place: VisitedPlace | null) => void;
-  setTooltipPos: (pos: { x: number; y: number } | null) => void;
   svgRef: React.RefObject<SVGSVGElement | null>;
 }) {
   const isPresent = useIsPresent();
   const shouldReduceMotion = useReducedMotion();
-  const keyboardShownRef = useRef<string | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const deckRef = useRef<HTMLDivElement>(null);
+  const [photos, setPhotos] = useState<MapPhotoIndex | null>(getCachedMapPhotos);
+  const [target, setTarget] = useState<DeckTarget | null>(null);
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const closeTimerRef = useRef<number | null>(null);
+  const keyboardOpenRef = useRef(false);
+  const suppressFocusOpenRef = useRef(false);
+  const pointerTypeRef = useRef("mouse");
+  const warmedClustersRef = useRef(new Set<string>());
+  const ctmRef = useRef<{ inv: DOMMatrix; at: number; scale: number } | null>(null);
+  const moveRafRef = useRef<number | null>(null);
+  const lastMoveRef = useRef<{ x: number; y: number } | null>(null);
+  const fancyboxWarmRef = useRef(false);
+  const slowRef = useRef<boolean | null>(null);
+
+  useEffect(() => {
+    if (photos) return;
+    let alive = true;
+    loadMapPhotos()
+      .then((data) => {
+        if (alive) setPhotos(data);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const points = useMemo<ProjectedPlace[]>(() => {
+    if (!baseMap.projection) return [];
+    const out: ProjectedPlace[] = [];
+    for (const place of visitedPlaces) {
+      const c = baseMap.projection([place.lng, place.lat]);
+      if (c) out.push({ place, x: c[0], y: c[1] });
+    }
+    return out;
+  }, [baseMap.projection, visitedPlaces]);
+
+  const clusters = useMemo(
+    () => clusterPins(points, expandedScale),
+    [points, expandedScale],
+  );
+  const clustersRef = useRef(clusters);
+  clustersRef.current = clusters;
+  const scaleRef = useRef(expandedScale);
+  scaleRef.current = expandedScale;
+
+  useEffect(() => {
+    setTarget(null);
+  }, [clusters]);
+
+  const cancelClose = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const closeDeck = useCallback(() => {
+    cancelClose();
+    keyboardOpenRef.current = false;
+    setTarget(null);
+  }, [cancelClose]);
+
+  const scheduleClose = useCallback(() => {
+    cancelClose();
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      keyboardOpenRef.current = false;
+      setTarget(null);
+    }, DECK_CLOSE_DELAY);
+  }, [cancelClose]);
+
+  useEffect(
+    () => () => {
+      cancelClose();
+      if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
+    },
+    [cancelClose],
+  );
+
+  const isSlow = () => {
+    if (slowRef.current === null) slowRef.current = isSlowConnection();
+    return slowRef.current;
+  };
+
+  const warmCluster = useCallback((cluster: PinCluster) => {
+    const data = getCachedMapPhotos();
+    if (!data || warmedClustersRef.current.has(cluster.id)) return;
+    warmedClustersRef.current.add(cluster.id);
+    const lists = cluster.places
+      .map((p) => data[p.name])
+      .filter((list): list is NonNullable<typeof list> => !!list?.length)
+      .sort((a, b) => b.length - a.length);
+    if (!lists.length) return;
+    warmThumbs(lists[0]);
+    const rest = lists.slice(1);
+    if (!rest.length) return;
+    const warmRest = () => rest.forEach((list) => warmThumbs(list));
+    if (typeof requestIdleCallback === "function") {
+      requestIdleCallback(warmRest, { timeout: 600 });
+    } else {
+      window.setTimeout(warmRest, 300);
+    }
+  }, []);
+
+  const openDeck = useCallback(
+    (cluster: PinCluster, el: SVGElement, viaKeyboard: boolean) => {
+      cancelClose();
+      keyboardOpenRef.current = viaKeyboard;
+      if (targetRef.current?.cluster.id === cluster.id) return;
+      const container = containerRef.current;
+      if (!container) return;
+      const pin = el.getBoundingClientRect();
+      const box = container.getBoundingClientRect();
+      warmCluster(cluster);
+      if (!fancyboxWarmRef.current && getCachedMapPhotos() && !isSlow()) {
+        fancyboxWarmRef.current = true;
+        const run = () => {
+          loadFancybox().catch(() => {
+            fancyboxWarmRef.current = false;
+          });
+        };
+        if (typeof requestIdleCallback === "function") {
+          requestIdleCallback(run, { timeout: 2000 });
+        } else {
+          window.setTimeout(run, 200);
+        }
+      }
+      setTarget({
+        cluster,
+        x: pin.left + pin.width / 2 - box.left,
+        y: pin.top + pin.height / 2 - box.top,
+        pinRadius: PIN_RADIUS_PX * (cluster.places.length > 1 ? 1.35 : 1) * 1.5,
+        width: box.width,
+        height: box.height,
+        pinEl: el,
+      });
+    },
+    [cancelClose, warmCluster],
+  );
+
+  const focusDeck = useCallback(() => {
+    requestAnimationFrame(() => {
+      deckRef.current
+        ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"], .pd-card')
+        ?.focus();
+    });
+  }, []);
+
+  const focusPinQuietly = useCallback((pin: SVGElement | undefined) => {
+    if (!pin || !pin.isConnected) return;
+    suppressFocusOpenRef.current = true;
+    pin.focus({ preventScroll: true });
+    suppressFocusOpenRef.current = false;
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || !targetRef.current || isFancyboxOpen()) return;
+      e.stopPropagation();
+      e.preventDefault();
+      const pin = targetRef.current.pinEl;
+      const focusInDeck = !!deckRef.current?.contains(document.activeElement);
+      closeDeck();
+      if (focusInDeck) focusPinQuietly(pin);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [closeDeck, focusPinQuietly]);
+
+  const handleFocusLeave = useCallback(
+    (next: Element | null) => {
+      if (!next) return;
+      if (next === targetRef.current?.pinEl) return;
+      closeDeck();
+    },
+    [closeDeck],
+  );
+
+  const handleOpenPhoto = useCallback(
+    (place: string, index: number, origin: Element | null) => {
+      const list = getCachedMapPhotos()?.[place];
+      if (!list) return;
+      const pinEl = targetRef.current?.pinEl;
+      const viaKeyboard = keyboardOpenRef.current;
+      openFancyboxGallery(
+        list.map((p) => ({
+          src: p.full,
+          thumb: p.thumb2x,
+          caption: p.title,
+          width: p.width,
+          height: p.height,
+        })),
+        index,
+        {
+          origin: (slide) => (slide.index === index ? origin : null),
+          onClose: () => {
+            if (viaKeyboard) focusPinQuietly(pinEl);
+            else (document.activeElement as HTMLElement | null)?.blur();
+          },
+        },
+      ).catch(() => {});
+      closeDeck();
+    },
+    [closeDeck, focusPinQuietly],
+  );
+
+  const handleSvgPointerMove = useCallback(
+    (e: React.PointerEvent<SVGSVGElement>) => {
+      if (e.pointerType !== "mouse") return;
+      lastMoveRef.current = { x: e.clientX, y: e.clientY };
+      if (moveRafRef.current !== null) return;
+      moveRafRef.current = requestAnimationFrame(() => {
+        moveRafRef.current = null;
+        const pt = lastMoveRef.current;
+        const svg = svgRef.current;
+        if (!pt || !svg || !getCachedMapPhotos() || isSlow()) return;
+        const scale = scaleRef.current;
+        const now = performance.now();
+        let ctm = ctmRef.current;
+        if (!ctm || now - ctm.at > 400 || ctm.scale !== scale) {
+          const m = svg.getScreenCTM();
+          if (!m) return;
+          ctm = ctmRef.current = { inv: m.inverse(), at: now, scale };
+        }
+        const p = new DOMPoint(pt.x, pt.y).matrixTransform(ctm.inv);
+        const limit = WARM_RADIUS_PX / scale;
+        const limitSq = limit * limit;
+        for (const c of clustersRef.current) {
+          if (warmedClustersRef.current.has(c.id)) continue;
+          const dx = c.x - p.x;
+          const dy = c.y - p.y;
+          if (dx * dx + dy * dy < limitSq) warmCluster(c);
+        }
+      });
+    },
+    [svgRef, warmCluster],
+  );
+
   if (!isPresent) return null;
 
   return (
     <motion.div
+      ref={containerRef}
       layout={false}
       className="flex-1 w-full h-full relative p-0 sm:p-2 md:p-4"
       initial={
@@ -235,10 +485,8 @@ const IndiaMapModalMap = memo(function IndiaMapModalMap({
           viewBox={baseMap.viewBox || "0 0 800 800"}
           preserveAspectRatio="xMidYMid meet"
           className="w-full h-full touch-pan-x touch-pan-y"
-          onClick={() => {
-            setHoveredPlace(null);
-            setTooltipPos(null);
-          }}
+          onClick={closeDeck}
+          onPointerMove={handleSvgPointerMove}
         >
           <IndiaMapRegions
             regionPaths={regionPaths}
@@ -247,85 +495,83 @@ const IndiaMapModalMap = memo(function IndiaMapModalMap({
             interactive
           />
           <g>
-            {visitedPlaces.map((place) => {
-              const coords = baseMap.projection!([place.lng, place.lat]);
-              if (!coords) return null;
-
-              const isHovered = hoveredPlace?.name === place.name;
-              const baseRadius = 6 / expandedScale;
+            {clusters.map((cluster) => {
+              const isActive = target?.cluster.id === cluster.id;
+              const multi = cluster.places.length > 1;
+              const baseRadius =
+                (PIN_RADIUS_PX * (multi ? 1.35 : 1)) / expandedScale;
               const hoverRadius = baseRadius * 1.5;
-              const tapTargetRadius = Math.max(
-                14 / expandedScale,
-                baseRadius * 2.2,
-              );
+              const photoCount = photos
+                ? cluster.places.reduce(
+                    (sum, p) => sum + (photos[p.name]?.length ?? 0),
+                    0,
+                  )
+                : 0;
+              const names = cluster.places.map((p) => p.name).join(", ");
+              const label =
+                (multi ? `${names} – ${cluster.places.length} places` : names) +
+                (photoCount
+                  ? `, ${photoCount} ${photoCount === 1 ? "photo" : "photos"}`
+                  : "");
 
               return (
-                <g key={place.name}>
+                <g key={cluster.id}>
                   <circle
-                    cx={coords[0]}
-                    cy={coords[1]}
-                    r={tapTargetRadius}
+                    cx={cluster.x}
+                    cy={cluster.y}
+                    r={cluster.hitRadius}
                     className="fill-transparent cursor-pointer pointer-events-auto"
                     tabIndex={0}
                     role="button"
-                    aria-label={place.name}
+                    aria-label={label}
+                    aria-expanded={photoCount ? isActive : undefined}
                     onFocus={(e) => {
+                      if (suppressFocusOpenRef.current) return;
                       if (!e.currentTarget.matches(":focus-visible")) return;
-                      keyboardShownRef.current = place.name;
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      setTooltipPos({
-                        x: rect.left + rect.width / 2,
-                        y: rect.top + rect.height / 2,
-                      });
-                      setHoveredPlace(place);
+                      openDeck(cluster, e.currentTarget, true);
                     }}
-                    onBlur={() => {
-                      if (keyboardShownRef.current !== place.name) return;
-                      keyboardShownRef.current = null;
-                      setTooltipPos(null);
-                      setHoveredPlace(null);
+                    onBlur={(e) => {
+                      const next = e.relatedTarget as Element | null;
+                      if (next && deckRef.current?.contains(next)) return;
+                      if (
+                        keyboardOpenRef.current &&
+                        targetRef.current?.cluster.id === cluster.id
+                      ) {
+                        closeDeck();
+                      }
                     }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        e.currentTarget.dispatchEvent(
-                          new MouseEvent("click", { bubbles: true }),
-                        );
+                      if (e.key !== "Enter" && e.key !== " ") return;
+                      e.preventDefault();
+                      if (targetRef.current?.cluster.id !== cluster.id) {
+                        openDeck(cluster, e.currentTarget, true);
                       }
+                      focusDeck();
+                    }}
+                    onPointerDown={(e) => {
+                      pointerTypeRef.current = e.pointerType;
                     }}
                     onPointerEnter={(e) => {
                       if (e.pointerType === "mouse") {
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        setTooltipPos({
-                          x: rect.left + rect.width / 2,
-                          y: rect.top + rect.height / 2,
-                        });
-                        setHoveredPlace(place);
+                        openDeck(cluster, e.currentTarget, false);
                       }
                     }}
                     onPointerLeave={(e) => {
-                      if (e.pointerType === "mouse") {
-                        setTooltipPos(null);
-                        setHoveredPlace(null);
-                      }
+                      if (e.pointerType === "mouse") scheduleClose();
                     }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (hoveredPlace?.name === place.name) {
-                        setHoveredPlace(null);
-                        setTooltipPos(null);
-                      } else {
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        setTooltipPos({
-                          x: rect.left + rect.width / 2,
-                          y: rect.top + rect.height / 2,
-                        });
-                        setHoveredPlace(place);
+                      const isOpen = targetRef.current?.cluster.id === cluster.id;
+                      if (pointerTypeRef.current === "mouse") {
+                        if (!isOpen) openDeck(cluster, e.currentTarget, false);
+                        return;
                       }
+                      if (isOpen) closeDeck();
+                      else openDeck(cluster, e.currentTarget, false);
                     }}
                   />
                   <g
-                    transform={`translate(${coords[0]}, ${coords[1]})`}
+                    transform={`translate(${cluster.x}, ${cluster.y})`}
                     pointerEvents="none"
                   >
                     <circle
@@ -334,16 +580,28 @@ const IndiaMapModalMap = memo(function IndiaMapModalMap({
                       className="opacity-30 animate-ping pointer-events-none"
                     />
                     <circle
-                      r={isHovered ? hoverRadius : baseRadius}
+                      r={isActive ? hoverRadius : baseRadius}
                       fill="var(--accent)"
                       className="transition-all duration-300 pointer-events-none"
                     />
-                    {isHovered && (
+                    {isActive && (
                       <circle
                         r={hoverRadius + 2}
                         stroke="var(--accent)"
                         className="fill-none stroke-2 pointer-events-none"
                       />
+                    )}
+                    {multi && (
+                      <text
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        fill="var(--accent-contrast)"
+                        fontSize={9.5 / expandedScale}
+                        fontWeight={700}
+                        className="pointer-events-none select-none"
+                      >
+                        {cluster.places.length}
+                      </text>
                     )}
                   </g>
                 </g>
@@ -351,6 +609,18 @@ const IndiaMapModalMap = memo(function IndiaMapModalMap({
             })}
           </g>
         </svg>
+      )}
+      {!loading && baseMap.pathGenerator && (
+        <PlaceDeck
+          target={target}
+          photos={photos}
+          reducedMotion={!!shouldReduceMotion}
+          rootRef={deckRef}
+          onHoldOpen={cancelClose}
+          onRelease={scheduleClose}
+          onFocusLeave={handleFocusLeave}
+          onOpenPhoto={handleOpenPhoto}
+        />
       )}
     </motion.div>
   );
@@ -404,10 +674,6 @@ const IndiaMapCard: React.FC<IndiaMapCardProps> = ({
   const [topology, setTopology] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [hoveredPlace, setHoveredPlace] = useState<VisitedPlace | null>(null);
-  const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(
-    null,
-  );
 
   const fetchTopology = useCallback(async () => {
     setLoadFailed(false);
@@ -442,10 +708,24 @@ const IndiaMapCard: React.FC<IndiaMapCardProps> = ({
   }, [topology]);
 
   const handleClose = useCallback(() => {
-    setHoveredPlace(null);
-    setTooltipPos(null);
     setPortalVisible(false);
   }, []);
+
+  const prefetchMapPhotos = useCallback(() => {
+    loadMapPhotos().catch(() => {});
+  }, []);
+
+  useModalHistory(MAP_HISTORY_KEY, portalVisible, handleClose);
+  const deepLinkRef = useRef(false);
+  const [deepLinkTick, setDeepLinkTick] = useState(0);
+  useEffect(() => {
+    deepLinkRef.current = modalKeyFromHash() === MAP_HISTORY_KEY;
+  }, []);
+  useHashModalOpen((key) => {
+    if (key !== MAP_HISTORY_KEY) return;
+    deepLinkRef.current = true;
+    setDeepLinkTick((t) => t + 1);
+  });
 
   const handleExitComplete = useCallback(() => {
     setLayoutLock(false);
@@ -462,6 +742,7 @@ const IndiaMapCard: React.FC<IndiaMapCardProps> = ({
 
     const handleEscape = (e: KeyboardEvent) => {
       if (e.key === "Escape" || e.code === "Escape") {
+        if (isFancyboxOpen()) return;
         handleClose();
       }
     };
@@ -580,10 +861,19 @@ const IndiaMapCard: React.FC<IndiaMapCardProps> = ({
       return;
     }
     if (!portalVisible) {
+      prefetchMapPhotos();
       setLayoutLock(true);
       setPortalVisible(true);
     }
   };
+
+  useEffect(() => {
+    if (!deepLinkRef.current || !baseMap.pathGenerator || portalVisible) return;
+    deepLinkRef.current = false;
+    prefetchMapPhotos();
+    setLayoutLock(true);
+    setPortalVisible(true);
+  }, [baseMap.pathGenerator, portalVisible, prefetchMapPhotos, deepLinkTick]);
 
   const handleCardKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
@@ -610,6 +900,8 @@ const IndiaMapCard: React.FC<IndiaMapCardProps> = ({
               : `Travels - open map, ${visitedPlaces.length} cities visited`
           }
           onKeyDown={handleCardKeyDown}
+          onPointerEnter={prefetchMapPhotos}
+          onFocus={prefetchMapPhotos}
           className={cn(
             "relative h-full w-full rounded-[var(--radius-card)] border overflow-hidden bento-card group cursor-pointer",
             MAP_SHELL_CLASS,
@@ -785,30 +1077,10 @@ const IndiaMapCard: React.FC<IndiaMapCardProps> = ({
                     expandedScale={expandedScale}
                     isLightTheme={isLightTheme}
                     visitedPlaces={visitedPlaces}
-                    hoveredPlace={hoveredPlace}
-                    setHoveredPlace={setHoveredPlace}
-                    setTooltipPos={setTooltipPos}
                     svgRef={expandedSvgRef}
                   />
                 </motion.div>
 
-                {portalVisible && hoveredPlace && tooltipPos && (
-                  <div
-                    className="fixed z-[10000] pointer-events-none flex items-center justify-center transform -translate-x-1/2 -translate-y-full"
-                    style={{
-                      left: tooltipPos.x,
-                      top: tooltipPos.y - 16,
-                    }}
-                  >
-                    <div className="bg-[var(--text-primary)] text-[var(--surface-page)] px-3 py-1.5 md:px-4 md:py-2 rounded-md shadow-lg type-body-sm font-bold whitespace-nowrap">
-                      {hoveredPlace.name}
-                    </div>
-                    <div
-                      className="absolute top-full left-1/2 transform -translate-x-1/2 w-0 h-0 border-l-[6px] border-l-transparent border-r-[6px] border-r-transparent border-t-[6px]"
-                      style={{ borderTopColor: "var(--text-primary)" }}
-                    ></div>
-                  </div>
-                )}
               </motion.div>
             )}
           </AnimatePresence>,

@@ -7,7 +7,8 @@ import { twMerge } from "tailwind-merge";
 import BentoGrid from "./bento/BentoGrid";
 import BentoCard from "./bento/BentoCard";
 import { SPANS } from "./bento/spans";
-import fancyboxCssUrl from "@fancyapps/ui/dist/fancybox/fancybox.css?url";
+import { ensureFancyboxCss, openFancyboxGallery } from "../utils/fancybox";
+import { VISITED_PLACES } from "../data/visitedPlaces";
 
 const MusicStatsClient = lazy(() => import("./musicstats"));
 const RadialArtistHeatmap = lazy(() => import("./RadialArtistHeatmap"));
@@ -45,33 +46,6 @@ interface FunBentoGridProps {
   images: Image[];
   galleryImageCount: number;
 }
-
-const VISITED_PLACES = [
-  { name: "Mumbai", lat: 19.076, lng: 72.8777 },
-  { name: "Delhi", lat: 28.7041, lng: 77.1025 },
-  { name: "Agra", lat: 27.1767, lng: 78.0081 },
-  { name: "Manali", lat: 32.2432, lng: 77.1892 },
-  { name: "Manikaran", lat: 32.0167, lng: 77.35 },
-  { name: "Goa", lat: 15.2993, lng: 74.124 },
-  { name: "Fort Kochi", lat: 9.9658, lng: 76.2427 },
-  { name: "Ernakulam", lat: 9.9816, lng: 76.2999 },
-  { name: "Kunnukara", lat: 10.35, lng: 76.0833 },
-  { name: "Udupi", lat: 13.3409, lng: 74.7421 },
-  { name: "Mangaluru", lat: 12.9141, lng: 74.856 },
-  { name: "Mulki", lat: 13.0908, lng: 74.7941 },
-  { name: "Padubidri", lat: 13.1333, lng: 74.7667 },
-  { name: "Pune", lat: 18.5204, lng: 73.8567 },
-  { name: "Wada", lat: 19.68, lng: 73.25 },
-  { name: "Amritsar", lat: 31.634, lng: 74.8723 },
-  { name: "Chandigarh", lat: 30.7333, lng: 76.7794 },
-  { name: "Udaipur", lat: 24.5854, lng: 73.7125 },
-  { name: "Jaipur", lat: 26.9124, lng: 75.7873 },
-  { name: "Ranthambore", lat: 26.0173, lng: 76.5026 },
-  { name: "Ahmedabad", lat: 23.0225, lng: 72.5714 },
-  { name: "Coorg", lat: 12.4244, lng: 75.7382 },
-  { name: "Daman", lat: 20.4142, lng: 72.8328 },
-  { name: "Pilikula", lat: 12.9245, lng: 74.8907 },
-];
 
 const FunBentoGrid: React.FC<FunBentoGridProps> = ({
   images,
@@ -154,15 +128,6 @@ const FunBentoGrid: React.FC<FunBentoGridProps> = ({
       document.head.appendChild(style);
     }
   }, []);
-
-  const ensureFancyboxCss = () => {
-    if (typeof document === "undefined" || document.getElementById("fancybox-css")) return;
-    const link = document.createElement("link");
-    link.id = "fancybox-css";
-    link.rel = "stylesheet";
-    link.href = fancyboxCssUrl;
-    document.head.appendChild(link);
-  };
 
   const initFancybox = async () => {
     if (initPromiseRef.current) return initPromiseRef.current;
@@ -278,45 +243,23 @@ const FunBentoGrid: React.FC<FunBentoGridProps> = ({
         await initFancybox();
       }
 
-      const { Fancybox } = await import("@fancyapps/ui");
-
-      document.documentElement.style.setProperty(
-        "--scrollbar-width",
-        `${window.innerWidth - document.documentElement.clientWidth}px`,
-      );
-
       const startIndex = galleryDataRef.current.findIndex(
         (img: any) => img.src === src,
       );
 
-      Fancybox.show(
+      await openFancyboxGallery(
         galleryDataRef.current.map((img: any) => ({
           src: img.src,
-          thumb: img.src,
+          thumb: img.thumb || img.src,
           caption: img.title || img.caption || "",
           width: img.width,
           height: img.height,
         })),
+        startIndex >= 0 ? startIndex : 0,
         {
-          startIndex: startIndex >= 0 ? startIndex : 0,
-          dragToClose: false,
-          origin: (_fancybox: any, slide: any) => {
-            const link = document.querySelector(
-              `a[href="${slide.src}"]`,
-            ) as HTMLAnchorElement;
-            return link;
-          },
-          Thumbs: { type: "classic" },
-          Images: { zoom: true },
-          on: {
-            close: () => {
-              (document.activeElement as HTMLElement | null)?.blur();
-            },
-            destroy: () => {
-              document.documentElement.style.removeProperty("--scrollbar-width");
-            },
-          },
-        } as any,
+          origin: (slide) =>
+            document.querySelector(`a[href="${slide.src}"]`),
+        },
       );
     };
 
