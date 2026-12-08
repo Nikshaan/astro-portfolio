@@ -1,12 +1,6 @@
-import type { APIRoute } from "astro";
-import { LISTENBRAINZ_TOKEN, LISTENBRAINZ_USERNAME } from "astro:env/server";
-import { jsonResponse, keepAlive, logApiError } from "../../lib/apiResponse";
-import { ROUTE_CACHE_MS } from "../../lib/freshness";
+import { createMusicRoute } from "../../lib/musicRoute";
 import {
   calendarWeeks,
-  effectiveFetchedAt,
-  getTimeline,
-  peekTimeline,
   topArtists,
   weeklyPlayMatrix,
   type HeatmapWeek,
@@ -27,28 +21,11 @@ export interface RadialHeatmapResult {
   artists: RadialHeatmapArtist[];
 }
 
-const SERVER_CACHE_MS = ROUTE_CACHE_MS;
 const TARGET_WEEKS = 52;
 const TOP_N = 10;
 
-let cache: {
-  data: RadialHeatmapResult;
-  timestamp: number;
-  fetchedAt: number;
-} | null = null;
-
-function respond(
-  data: unknown,
-  cacheStatus: string,
-  fetchedAt: number,
-  status = 200,
-) {
-  const cdn =
-    cacheStatus === "STALE" || cacheStatus === "FALLBACK" ? "stale" : "music";
-  return jsonResponse(data, { status, cacheStatus, fetchedAt, cdn });
-}
-
-function buildResult(timeline: Timeline, nowMs: number): RadialHeatmapResult {
+function buildResult(timeline: Timeline): RadialHeatmapResult {
+  const nowMs = Date.now();
   const weeks = calendarWeeks(nowMs, TARGET_WEEKS);
   const rankingStart = weeks[0]?.from ?? Math.floor(nowMs / 1000);
   const artists = topArtists(timeline, rankingStart, TOP_N);
@@ -60,82 +37,4 @@ function buildResult(timeline: Timeline, nowMs: number): RadialHeatmapResult {
   };
 }
 
-let pendingRequest: Promise<RadialHeatmapResult> | null = null;
-
-export const GET: APIRoute = async () => {
-  if (!LISTENBRAINZ_USERNAME) {
-    return respond(
-      { error: "ListenBrainz username not configured" },
-      "ERROR",
-      0,
-      500,
-    );
-  }
-
-  const now = Date.now();
-  const anchorSec = Math.floor(now / 1000);
-  const cacheAge = cache ? now - cache.timestamp : Number.POSITIVE_INFINITY;
-
-  if (cache && cacheAge < SERVER_CACHE_MS) {
-    return respond(cache.data, "HIT", cache.fetchedAt);
-  }
-
-  if (pendingRequest) {
-    try {
-      const data = await pendingRequest;
-      return respond(data, "DEDUPED", cache?.fetchedAt ?? Date.now());
-    } catch {}
-  }
-
-  const execute = async (): Promise<RadialHeatmapResult> => {
-    const timeline = await getTimeline(
-      LISTENBRAINZ_USERNAME,
-      LISTENBRAINZ_TOKEN ?? "",
-      anchorSec,
-    );
-    const data = buildResult(timeline, now);
-    cache = {
-      data,
-      timestamp: Date.now(),
-      fetchedAt: effectiveFetchedAt(timeline),
-    };
-    return data;
-  };
-
-  const run = execute();
-  pendingRequest = run;
-  keepAlive(run);
-  void run.catch(() => {}).finally(() => {
-    if (pendingRequest === run) pendingRequest = null;
-  });
-
-  try {
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("Timeline fetch timeout")), 3500),
-    );
-    const data = await Promise.race([run, timeoutPromise]);
-    return respond(data, "FRESH", cache?.fetchedAt ?? Date.now());
-  } catch (error) {
-    logApiError("music-radial-heatmap", "timeline", error);
-    if (cache && cache.timestamp > 0) {
-      return respond(cache.data, "STALE", cache.fetchedAt);
-    }
-
-    const fallback = peekTimeline();
-    if (fallback) {
-      const data = buildResult(fallback, now);
-      const fetchedAt = effectiveFetchedAt(fallback);
-      if (!cache || cache.timestamp === 0) {
-        cache = { data, timestamp: 0, fetchedAt };
-      }
-      return respond(data, "STALE", fetchedAt);
-    }
-
-    return respond(
-      { error: "Failed to fetch radial heatmap" },
-      "ERROR",
-      0,
-      500,
-    );
-  }
-};
+export const GET = createMusicRoute("music-radial-heatmap", buildResult);

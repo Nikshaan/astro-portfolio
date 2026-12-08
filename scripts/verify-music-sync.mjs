@@ -1,4 +1,5 @@
 import { fetchListensRange } from "./lib/listenbrainz.mjs";
+import { qualifyingListens } from "../src/lib/listenCore.mjs";
 
 const USERNAME = process.env.LISTENBRAINZ_USERNAME || "";
 const TOKEN = process.env.LISTENBRAINZ_TOKEN || "";
@@ -67,6 +68,7 @@ async function fetchApi(url) {
     data: await res.json(),
     cacheStatus: res.headers.get("x-cache-status") || "?",
     fetchedAt: Number(res.headers.get("x-fetched-at")) || 0,
+    health: res.headers.get("x-music-health") || "",
   };
 }
 
@@ -95,7 +97,10 @@ const fromSec = Math.min(
   todayStart - (CHECK_DAYS - 1) * DAY_SEC,
   currentWeek.from,
 );
-const scrobbles = await fetchListensRange(USERNAME, TOKEN, fromSec, cutoffSec);
+const CONTEXT_SEC = 6 * 60 * 60;
+const scrobbles = qualifyingListens(
+  await fetchListensRange(USERNAME, TOKEN, fromSec - CONTEXT_SEC, cutoffSec),
+).filter((s) => s.ts >= fromSec);
 
 console.log(
   `stats:  cache=${stats.cacheStatus} fetchedAt=${
@@ -108,12 +113,26 @@ console.log(
   }`,
 );
 console.log(
-  `ListenBrainz listens considered: ${scrobbles.length} (older than ${Math.round(
+  `ListenBrainz scrobbles considered: ${scrobbles.length} (older than ${Math.round(
     GRACE_SEC / 60,
   )} min)`,
 );
 
 const errors = [];
+
+console.log(`health: ${stats.health || "missing"}`);
+const health = Object.fromEntries(
+  stats.health
+    .split(",")
+    .map((part) => part.trim().split("="))
+    .filter((pair) => pair.length === 2),
+);
+if (health.spotify !== "ok") {
+  errors.push(`real-time source is not healthy: spotify=${health.spotify ?? "missing"}`);
+}
+if (health.history !== "ok") {
+  errors.push(`ListenBrainz history is not healthy: history=${health.history ?? "missing"}`);
+}
 
 const apiByLabel = new Map(weekly.map((d) => [d?.name, d?.scrobbles ?? 0]));
 for (let i = 0; i < CHECK_DAYS; i++) {

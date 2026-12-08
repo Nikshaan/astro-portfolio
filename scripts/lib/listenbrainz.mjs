@@ -1,10 +1,13 @@
-export const API_BASE = "https://api.listenbrainz.org/1";
-export const USER_AGENT = "nikshaan.dev-portfolio/1.0 ( https://nikshaan.dev )";
+import {
+  LISTENBRAINZ_API,
+  USER_AGENT,
+  fromListenBrainz,
+} from "../../src/lib/listenCore.mjs";
 
 const PAGE_SIZE = 1000;
-const MAX_PAGES = 25;
+const MAX_PAGES = 120;
 const REQUEST_TIMEOUT_MS = 15_000;
-const MAX_RATE_LIMIT_RETRIES = 3;
+const MAX_RATE_LIMIT_RETRIES = 6;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -18,7 +21,7 @@ function rateLimitWaitMs(response) {
   return Math.min(Math.max(resetIn, 1), 15) * 1000;
 }
 
-export async function listenBrainzFetch(url, token, maxRetries = 5) {
+async function listenBrainzFetch(url, token, maxRetries = 5) {
   const headers = { Accept: "application/json", "User-Agent": USER_AGENT };
   if (token) headers.Authorization = `Token ${token}`;
 
@@ -57,51 +60,28 @@ export async function listenBrainzFetch(url, token, maxRetries = 5) {
   throw new Error(`Request failed for ${url}: ${String(lastError)}`);
 }
 
-function listenArtist(meta) {
-  const names = meta?.additional_info?.artist_names;
-  const first = Array.isArray(names) && typeof names[0] === "string" ? names[0].trim() : "";
-  return first || String(meta?.artist_name ?? "").trim();
-}
-
-function listenArtistMbid(meta) {
-  const mapping = meta?.mbid_mapping;
-  const id =
-    mapping?.artists?.[0]?.artist_mbid ??
-    mapping?.artist_mbids?.[0] ??
-    meta?.additional_info?.artist_mbids?.[0] ??
-    "";
-  return typeof id === "string" ? id : "";
-}
-
-function parsePage(json) {
-  const raw = json?.payload?.listens;
-  const list = Array.isArray(raw) ? raw : [];
-  const listens = [];
-  let oldestTs = Number.POSITIVE_INFINITY;
-  for (const l of list) {
-    const ts = Number(l?.listened_at);
-    if (!Number.isFinite(ts)) continue;
-    if (ts < oldestTs) oldestTs = ts;
-    const artist = listenArtist(l?.track_metadata);
-    if (!artist) continue;
-    listens.push({ ts, artist, mbid: listenArtistMbid(l?.track_metadata) });
-  }
-  return { listens, rawCount: list.length, oldestTs };
-}
-
 export async function fetchListensRange(username, token, fromSec, toSec) {
   const out = [];
   let maxTs = toSec + 1;
   for (let page = 0; page < MAX_PAGES; page++) {
     const url =
-      `${API_BASE}/user/${encodeURIComponent(username)}/listens` +
+      `${LISTENBRAINZ_API}/user/${encodeURIComponent(username)}/listens` +
       `?count=${PAGE_SIZE}&max_ts=${maxTs}`;
     const json = await (await listenBrainzFetch(url, token)).json();
-    const { listens, rawCount, oldestTs } = parsePage(json);
-    for (const l of listens) {
-      if (l.ts >= fromSec && l.ts <= toSec) out.push(l);
+    const raw = Array.isArray(json?.payload?.listens) ? json.payload.listens : [];
+    let oldestTs = Number.POSITIVE_INFINITY;
+    for (const item of raw) {
+      const ts = Number(item?.listened_at);
+      if (Number.isFinite(ts) && ts < oldestTs) oldestTs = ts;
+      const listen = fromListenBrainz(item);
+      if (listen && listen.ts >= fromSec && listen.ts <= toSec) out.push(listen);
     }
-    if (rawCount < PAGE_SIZE || oldestTs < fromSec || !Number.isFinite(oldestTs)) {
+    if (
+      raw.length < PAGE_SIZE ||
+      !Number.isFinite(oldestTs) ||
+      oldestTs < fromSec ||
+      oldestTs >= maxTs
+    ) {
       return out.sort((a, b) => a.ts - b.ts);
     }
     maxTs = oldestTs;

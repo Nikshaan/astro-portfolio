@@ -16,6 +16,7 @@ export interface LiveResourceOptions<T> {
   staleAfterMs?: number;
   maxAgeMs?: number;
   onFetch?: () => void;
+  onChange?: (data: T) => void;
   isUsable?: (data: T) => boolean;
   snapshotUrl?: string;
 }
@@ -23,6 +24,8 @@ export interface LiveResourceOptions<T> {
 const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const VISIBILITY_MIN_GAP_MS = 30_000;
 const STALE_RETRY_MS = [2500, 8000] as const;
+const OLDER_TOLERANCE_MS = 5_000;
+const PERSIST_MIN_GAP_MS = 60_000;
 const DEGRADED_CACHE_STATUSES = new Set(["FALLBACK", "UPSTREAM_ERROR", "ERROR"]);
 
 type Listener<T> = (snapshot: LiveSnapshot<T>) => void;
@@ -57,6 +60,7 @@ export function createLiveResource<T>(options: LiveResourceOptions<T>) {
     pollMs,
     maxAgeMs = DEFAULT_MAX_AGE_MS,
     onFetch,
+    onChange,
     isUsable,
     snapshotUrl,
   } = options;
@@ -72,6 +76,8 @@ export function createLiveResource<T>(options: LiveResourceOptions<T>) {
   let data: T | null = null;
   let dataIsUsable = false;
   let fetchedAt = 0;
+  let lastBody: string | null = null;
+  let persistedAt = 0;
   let diskBooted = false;
   let inflight: Promise<T> | null = null;
   let buildSnapshot: Promise<boolean> | null = null;
@@ -161,7 +167,8 @@ export function createLiveResource<T>(options: LiveResourceOptions<T>) {
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
-      const parsed = validate(await response.json());
+      const body = await response.text();
+      const parsed = validate(JSON.parse(body));
       const degraded =
         DEGRADED_CACHE_STATUSES.has(
           response.headers.get("X-Cache-Status") ?? "",
@@ -173,15 +180,29 @@ export function createLiveResource<T>(options: LiveResourceOptions<T>) {
       }
 
       const at = parseFetchedAt(response, Date.now());
-      data = parsed;
-      dataIsUsable = !degraded;
-      fetchedAt = at;
+      if (data !== null && dataIsUsable && at + OLDER_TOLERANCE_MS < fetchedAt) {
+        noteFetchedAt(at);
+        setSnapshot({ loading: false, error: null });
+        return data;
+      }
+      const unchanged = !degraded && data !== null && body === lastBody;
+      const changed = !degraded && lastBody !== null && body !== lastBody;
+      if (!degraded) lastBody = body;
+      if (!unchanged) {
+        data = parsed;
+        dataIsUsable = !degraded;
+      }
+      fetchedAt = Math.max(fetchedAt, at);
       if (!degraded) {
-        setPersistentCache(key, parsed, at);
+        if (!unchanged || Date.now() - persistedAt >= PERSIST_MIN_GAP_MS) {
+          setPersistentCache(key, data, fetchedAt);
+          persistedAt = Date.now();
+        }
         noteFetchedAt(at);
       }
-      setSnapshot({ data: parsed, loading: false, error: null, fetchedAt: at });
-      return parsed;
+      setSnapshot({ data, loading: false, error: null, fetchedAt });
+      if (changed && data !== null) onChange?.(data);
+      return data as T;
     })();
 
     try {
@@ -258,7 +279,7 @@ export function createLiveResource<T>(options: LiveResourceOptions<T>) {
 
   function onVisibility() {
     if (document.visibilityState !== "visible") return;
-    poll(VISIBILITY_MIN_GAP_MS);
+    poll(Math.min(VISIBILITY_MIN_GAP_MS, pollMs));
   }
 
   function startLiveRefresh() {

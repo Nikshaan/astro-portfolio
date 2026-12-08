@@ -1,54 +1,125 @@
 import snapshotData from "../generated/musicSnapshot.json";
-import { TIMELINE_TTL_MS } from "./freshness";
+import { keepAlive } from "./apiResponse";
+import {
+  HISTORY_FALLBACK_REFRESH_MS,
+  HISTORY_REFRESH_MS,
+  SPOTIFY_REFRESH_MS,
+} from "./freshness";
+import {
+  LISTENBRAINZ_API,
+  USER_AGENT,
+  fromListenBrainz,
+  fromSpotify,
+  mergeRecent,
+  qualifyingListens,
+  totalsKeys,
+} from "./listenCore.mjs";
+
+export { LISTENBRAINZ_API };
 
 export interface Scrobble {
   ts: number;
   artist: string;
+  trackKey?: number;
+  albumKey?: number;
+}
+
+export interface MusicHealth {
+  spotify: "ok" | "error" | "off";
+  history: "ok" | "error" | "lagging";
 }
 
 export interface Timeline {
   scrobbles: Scrobble[];
   fromSec: number;
-  toSec: number;
   fetchedAt: number;
+  totals: number[];
+  version: number;
+  health: MusicHealth;
+}
+
+export interface SpotifyUserAuth {
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+}
+
+export interface MusicSource {
+  username: string;
+  token: string;
+  spotify?: SpotifyUserAuth;
+}
+
+interface Listen {
+  ts: number;
+  artist: string;
+  track: string;
+  album: string;
+  durationSec: number;
+  playedSec: number | null;
+  mbid: string;
 }
 
 interface SnapshotFile {
   artists: string[];
   artistMbids?: string[];
   scrobbles: [number, number][];
-  fromSec: number;
   toSec: number;
   generatedAt: number;
+  totals?: {
+    plays: number;
+    tracks: number[];
+    artists: number[];
+    albums: number[];
+  };
 }
 
-interface Listen extends Scrobble {
-  mbid: string;
-}
+const snapshot = snapshotData as unknown as SnapshotFile;
 
-const snapshot = snapshotData as SnapshotFile;
+const baseTotals = {
+  toSec: snapshot.toSec,
+  plays: snapshot.totals?.plays ?? 0,
+  tracks: new Set(snapshot.totals?.tracks ?? []),
+  artists: new Set(snapshot.totals?.artists ?? []),
+  albums: new Set(snapshot.totals?.albums ?? []),
+};
 
-export const SNAPSHOT_GENERATED_AT = snapshot.generatedAt;
-
-export function effectiveFetchedAt(timeline: Timeline): number {
-  return timeline.fetchedAt > 0 ? timeline.fetchedAt : SNAPSHOT_GENERATED_AT;
-}
-
-export const LISTENBRAINZ_API = "https://api.listenbrainz.org/1";
-const USER_AGENT = "nikshaan.dev-portfolio/1.0 ( https://nikshaan.dev )";
+export const SECONDS_PER_DAY = 86_400;
+const SECONDS_PER_WEEK = 604_800;
+const ROLLING_DAYS = 365;
+const OVERLAP_SEC = 2 * SECONDS_PER_DAY;
+const CONTEXT_SEC = 6 * 60 * 60;
+const CLOCK_SKEW_SEC = 120;
 
 const PAGE_SIZE = 1000;
 const MAX_PAGES = 25;
 const REQUEST_TIMEOUT_MS = 8000;
+const MAX_RETRIES = 3;
 const MAX_RATE_LIMIT_RETRIES = 3;
 const MAX_RATE_LIMIT_WAIT_MS = 15_000;
+const HISTORY_RETRY_MS = 30_000;
+const HISTORY_LAG_WARN_SEC = 3 * 60 * 60;
 
-export const SECONDS_PER_DAY = 86_400;
-const SECONDS_PER_WEEK = 604_800;
-export const ROLLING_DAYS = 365;
-export const OVERLAP_SEC = 2 * SECONDS_PER_DAY;
+const SPOTIFY_API = "https://api.spotify.com/v1";
+const SPOTIFY_PAGE_LIMIT = 50;
+const SPOTIFY_FULL_RESYNC_MS = 30 * 60 * 1000;
+const SPOTIFY_TIMEOUT_MS = 4000;
+const SPOTIFY_ERROR_BACKOFF_MS = 60_000;
+const SPOTIFY_AUTH_BACKOFF_MS = 5 * 60_000;
+const RECENT_RETENTION_SEC = 2 * SECONDS_PER_DAY;
+const RECENT_MAX_ITEMS = 500;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function logTimeline(level: "error" | "warn", stage: string, message: string): void {
+  const line = JSON.stringify({ level, scope: "music-timeline", stage, message });
+  if (level === "error") console.error(line);
+  else console.warn(line);
+}
 
 class NonRetryableError extends Error {}
 
@@ -68,7 +139,7 @@ function isJson(response: Response): boolean {
 export async function fetchWithRetry(
   url: string,
   token?: string,
-  maxRetries = 3,
+  { timeoutMs = REQUEST_TIMEOUT_MS, retries = MAX_RETRIES } = {},
 ): Promise<Response> {
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -80,19 +151,12 @@ export async function fetchWithRetry(
   let rateLimitRetries = 0;
   let rateLimitWaitMs = 0;
 
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(
-      () => controller.abort(),
-      REQUEST_TIMEOUT_MS,
-    );
-
+  for (let attempt = 0; attempt < retries; attempt++) {
     try {
       const response = await fetch(url, {
-        signal: controller.signal,
+        signal: AbortSignal.timeout(timeoutMs),
         headers,
       });
-      clearTimeout(timeoutId);
 
       if (response.status === 429) {
         if (
@@ -125,78 +189,17 @@ export async function fetchWithRetry(
         lastError = new Error(`Unexpected HTTP status ${response.status}`);
       }
     } catch (err) {
-      clearTimeout(timeoutId);
       if (err instanceof NonRetryableError) {
         throw new Error(`Request failed for ${url}: ${err.message}`);
       }
       lastError = err;
-      if (attempt === maxRetries - 1) break;
+      if (attempt === retries - 1) break;
     }
 
     await sleep(Math.min(1000 * Math.pow(2, attempt), 4000));
   }
 
   throw new Error(`Max retries exceeded for ${url}: ${String(lastError)}`);
-}
-
-function listensUrl(username: string, maxTs: number): string {
-  return (
-    `${LISTENBRAINZ_API}/user/${encodeURIComponent(username)}/listens` +
-    `?count=${PAGE_SIZE}&max_ts=${maxTs}`
-  );
-}
-
-interface ListenMeta {
-  artist_name?: string;
-  additional_info?: { artist_names?: unknown; artist_mbids?: unknown };
-  mbid_mapping?: {
-    artists?: { artist_mbid?: string }[];
-    artist_mbids?: string[];
-  };
-}
-
-function listenArtist(meta: ListenMeta | undefined): string {
-  const names = meta?.additional_info?.artist_names;
-  const first =
-    Array.isArray(names) && typeof names[0] === "string" ? names[0].trim() : "";
-  return first || String(meta?.artist_name ?? "").trim();
-}
-
-function listenArtistMbid(meta: ListenMeta | undefined): string {
-  const mapping = meta?.mbid_mapping;
-  const extra = meta?.additional_info?.artist_mbids;
-  const id =
-    mapping?.artists?.[0]?.artist_mbid ??
-    mapping?.artist_mbids?.[0] ??
-    (Array.isArray(extra) ? extra[0] : undefined) ??
-    "";
-  return typeof id === "string" ? id : "";
-}
-
-function parsePage(raw: unknown): {
-  listens: Listen[];
-  rawCount: number;
-  oldestTs: number;
-} {
-  const root = raw as { payload?: { listens?: unknown } } | null;
-  const list = Array.isArray(root?.payload?.listens)
-    ? (root.payload.listens as {
-        listened_at?: unknown;
-        track_metadata?: ListenMeta;
-      }[])
-    : [];
-
-  const listens: Listen[] = [];
-  let oldestTs = Number.POSITIVE_INFINITY;
-  for (const l of list) {
-    const ts = Number(l?.listened_at);
-    if (!Number.isFinite(ts)) continue;
-    if (ts < oldestTs) oldestTs = ts;
-    const artist = listenArtist(l?.track_metadata);
-    if (!artist) continue;
-    listens.push({ ts, artist, mbid: listenArtistMbid(l?.track_metadata) });
-  }
-  return { listens, rawCount: list.length, oldestTs };
 }
 
 const artistMbids = new Map<string, string>();
@@ -209,52 +212,258 @@ export function artistMbid(name: string): string | undefined {
   return artistMbids.get(name.toLowerCase());
 }
 
-async function fetchRangeOrThrow(
+async function fetchListenBrainzRange(
   username: string,
   token: string,
   fromSec: number,
   toSec: number,
-): Promise<Scrobble[]> {
-  const scrobbles: Scrobble[] = [];
+): Promise<Listen[]> {
+  const listens: Listen[] = [];
   let maxTs = toSec + 1;
 
   for (let page = 0; page < MAX_PAGES; page++) {
-    const res = await fetchWithRetry(listensUrl(username, maxTs), token);
-    const { listens, rawCount, oldestTs } = parsePage(await res.json());
+    const res = await fetchWithRetry(
+      `${LISTENBRAINZ_API}/user/${encodeURIComponent(username)}/listens?count=${PAGE_SIZE}&max_ts=${maxTs}`,
+      token,
+    );
+    const json = (await res.json()) as { payload?: { listens?: unknown } };
+    const raw = Array.isArray(json?.payload?.listens)
+      ? (json.payload.listens as { listened_at?: unknown }[])
+      : [];
 
-    for (const l of listens) {
-      if (l.ts < fromSec || l.ts > toSec) continue;
-      rememberMbid(l.artist, l.mbid);
-      scrobbles.push({ ts: l.ts, artist: l.artist });
+    let oldestTs = Number.POSITIVE_INFINITY;
+    for (const item of raw) {
+      const ts = Number(item?.listened_at);
+      if (Number.isFinite(ts) && ts < oldestTs) oldestTs = ts;
+      const listen = fromListenBrainz(item) as Listen | null;
+      if (!listen || listen.ts < fromSec || listen.ts > toSec) continue;
+      rememberMbid(listen.artist, listen.mbid);
+      listens.push(listen);
     }
 
     if (
-      rawCount < PAGE_SIZE ||
+      raw.length < PAGE_SIZE ||
       !Number.isFinite(oldestTs) ||
-      oldestTs < fromSec
+      oldestTs < fromSec ||
+      oldestTs >= maxTs
     ) {
-      return scrobbles.sort((a, b) => a.ts - b.ts);
+      return listens;
     }
     maxTs = oldestTs;
   }
 
-  console.warn(
-    JSON.stringify({
-      scope: "music-timeline",
-      msg: "listen count exceeds fetch cap; oldest listens in range are dropped",
-      cap: PAGE_SIZE * MAX_PAGES,
-    }),
+  logTimeline(
+    "warn",
+    "listenbrainz",
+    `listen count exceeds fetch cap of ${PAGE_SIZE * MAX_PAGES}; oldest listens in range are dropped`,
   );
-  return scrobbles.sort((a, b) => a.ts - b.ts);
+  return listens;
+}
+
+class SpotifyError extends Error {
+  constructor(
+    message: string,
+    readonly backoffMs: number,
+  ) {
+    super(message);
+  }
+}
+
+let spotifyAccess: { value: string; expiresAt: number } | null = null;
+let spotifyBlockedUntil = 0;
+
+function retryAfterMs(response: Response, fallbackMs: number): number {
+  const sec = Number(response.headers.get("Retry-After"));
+  return Number.isFinite(sec) && sec > 0 ? sec * 1000 : fallbackMs;
+}
+
+async function spotifyAccessToken(auth: SpotifyUserAuth): Promise<string> {
+  if (spotifyAccess && Date.now() < spotifyAccess.expiresAt) {
+    return spotifyAccess.value;
+  }
+  const res = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
+    headers: {
+      Authorization: `Basic ${btoa(`${auth.clientId}:${auth.clientSecret}`)}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: auth.refreshToken,
+    }),
+  });
+  if (res.status === 400 || res.status === 401) {
+    await res.body?.cancel();
+    throw new SpotifyError(
+      `Spotify rejected the refresh token (HTTP ${res.status}); re-run scripts/spotify-auth.mjs`,
+      SPOTIFY_AUTH_BACKOFF_MS,
+    );
+  }
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new SpotifyError(
+      `Spotify token refresh failed: HTTP ${res.status}`,
+      retryAfterMs(res, SPOTIFY_ERROR_BACKOFF_MS),
+    );
+  }
+  const json = (await res.json()) as { access_token?: string; expires_in?: number };
+  if (!json.access_token) {
+    throw new SpotifyError("Spotify token refresh returned no token", SPOTIFY_ERROR_BACKOFF_MS);
+  }
+  spotifyAccess = {
+    value: json.access_token,
+    expiresAt: Date.now() + Math.max(60, (json.expires_in ?? 3600) - 60) * 1000,
+  };
+  return spotifyAccess.value;
+}
+
+export function spotifyAvailable(): boolean {
+  return Date.now() >= spotifyBlockedUntil;
+}
+
+export async function spotifyGet(
+  auth: SpotifyUserAuth,
+  path: string,
+): Promise<unknown> {
+  if (Date.now() < spotifyBlockedUntil) {
+    throw new SpotifyError("Spotify calls paused after an earlier failure", 0);
+  }
+  try {
+    const access = await spotifyAccessToken(auth);
+    const res = await fetch(`${SPOTIFY_API}${path}`, {
+      signal: AbortSignal.timeout(SPOTIFY_TIMEOUT_MS),
+      headers: { Authorization: `Bearer ${access}` },
+    });
+    if (res.ok) return await res.json();
+    await res.body?.cancel();
+    if (res.status === 401) {
+      spotifyAccess = null;
+      throw new SpotifyError("Spotify access token expired", 0);
+    }
+    throw new SpotifyError(
+      `Spotify ${path.split("?")[0]} failed: HTTP ${res.status}`,
+      res.status === 429
+        ? retryAfterMs(res, SPOTIFY_ERROR_BACKOFF_MS)
+        : SPOTIFY_ERROR_BACKOFF_MS,
+    );
+  } catch (error) {
+    const backoff =
+      error instanceof SpotifyError ? error.backoffMs : SPOTIFY_ERROR_BACKOFF_MS / 4;
+    if (backoff > 0) {
+      spotifyBlockedUntil = Math.max(spotifyBlockedUntil, Date.now() + backoff);
+    }
+    throw error;
+  }
+}
+
+async function fetchSpotifyPlays(
+  auth: SpotifyUserAuth,
+  afterMs: number | null,
+): Promise<{ listens: Listen[]; newestMs: number }> {
+  const query = afterMs ? `&after=${afterMs}` : "";
+  const json = (await spotifyGet(
+    auth,
+    `/me/player/recently-played?limit=${SPOTIFY_PAGE_LIMIT}${query}`,
+  )) as { items?: { played_at?: string }[] };
+  const items = Array.isArray(json.items) ? json.items : [];
+
+  if (afterMs && items.length >= SPOTIFY_PAGE_LIMIT) {
+    return fetchSpotifyPlays(auth, null);
+  }
+
+  let newestMs = afterMs ?? 0;
+  const listens: Listen[] = [];
+  for (const item of items) {
+    const playedMs = Date.parse(item?.played_at ?? "");
+    if (Number.isFinite(playedMs) && playedMs > newestMs) newestMs = playedMs;
+    const listen = fromSpotify(item) as Listen | null;
+    if (listen) listens.push(listen);
+  }
+  return { listens, newestMs };
+}
+
+interface HistoryWindow {
+  older: Scrobble[];
+  windowFromSec: number;
+  history: Listen[];
+  historyToSec: number;
+  newestHistorySec: number;
 }
 
 interface TimelineState {
+  window: HistoryWindow;
+  recent: Listen[];
+  recentCursorMs: number;
+  spotifyOkAt: number;
+  spotifyNextAt: number;
+  spotifyFailing: boolean;
+  historyOkAt: number;
+  historyNextAt: number;
+  historyFailing: boolean;
   scrobbles: Scrobble[];
-  coveredToSec: number;
-  fetchedAt: number;
+  totals: number[];
+  version: number;
 }
 
-function decodeSnapshot(): TimelineState {
+function computeTotals(scrobbles: Scrobble[]): number[] {
+  let plays = baseTotals.plays;
+  const tracks = new Set<number>();
+  const artists = new Set<number>();
+  const albums = new Set<number>();
+  for (let i = lowerBound(scrobbles, baseTotals.toSec + 1); i < scrobbles.length; i++) {
+    const s = scrobbles[i];
+    plays++;
+    if (s.trackKey !== undefined && !baseTotals.tracks.has(s.trackKey)) {
+      tracks.add(s.trackKey);
+    }
+    const artistKey = totalsKeys({ artist: s.artist, track: "", album: "" }).artist;
+    if (!baseTotals.artists.has(artistKey)) artists.add(artistKey);
+    if (s.albumKey && !baseTotals.albums.has(s.albumKey)) albums.add(s.albumKey);
+  }
+  return [
+    plays,
+    baseTotals.tracks.size + tracks.size,
+    baseTotals.artists.size + artists.size,
+    baseTotals.albums.size + albums.size,
+  ];
+}
+
+function toScrobble(listen: Listen): Scrobble {
+  const keys = totalsKeys(listen);
+  return {
+    ts: listen.ts,
+    artist: listen.artist,
+    trackKey: keys.track,
+    albumKey: keys.album || undefined,
+  };
+}
+
+function lowerBound(scrobbles: Scrobble[], ts: number): number {
+  let lo = 0;
+  let hi = scrobbles.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (scrobbles[mid].ts < ts) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function rollingStartSec(nowSec: number): number {
+  return nowSec - ROLLING_DAYS * SECONDS_PER_DAY;
+}
+
+let state: TimelineState | null = null;
+let historyInflight: Promise<void> | null = null;
+let spotifyInflight: Promise<void> | null = null;
+
+function ensureState(): TimelineState {
+  if (state) return state;
   snapshot.artists.forEach((name, i) =>
     rememberMbid(name, snapshot.artistMbids?.[i] ?? ""),
   );
@@ -262,129 +471,187 @@ function decodeSnapshot(): TimelineState {
     ts,
     artist: snapshot.artists[idx] ?? "",
   }));
-  return { scrobbles, coveredToSec: snapshot.toSec, fetchedAt: 0 };
+  state = {
+    window: {
+      older: scrobbles,
+      windowFromSec: snapshot.toSec,
+      history: [],
+      historyToSec: snapshot.toSec,
+      newestHistorySec: snapshot.toSec,
+    },
+    recent: [],
+    recentCursorMs: 0,
+    spotifyOkAt: 0,
+    spotifyNextAt: 0,
+    spotifyFailing: false,
+    historyOkAt: 0,
+    historyNextAt: 0,
+    historyFailing: false,
+    scrobbles,
+    totals: computeTotals(scrobbles),
+    version: 0,
+  };
+  return state;
 }
 
-function pruneOld(scrobbles: Scrobble[], cutoffSec: number): Scrobble[] {
-  let start = 0;
-  while (start < scrobbles.length && scrobbles[start].ts < cutoffSec) start++;
-  return start === 0 ? scrobbles : scrobbles.slice(start);
+function rebuild(s: TimelineState): void {
+  const nowSec = nowSeconds();
+  const { older, windowFromSec, history } = s.window;
+  const contextFromSec = windowFromSec - CONTEXT_SEC;
+  const recent = s.recent.filter(
+    (l) => l.ts >= contextFromSec && l.ts <= nowSec + CLOCK_SKEW_SEC,
+  );
+  const delta = (qualifyingListens(mergeRecent(history, recent)) as Listen[])
+    .filter((l) => l.ts >= windowFromSec)
+    .map(toScrobble);
+  const keepFrom = lowerBound(older, rollingStartSec(nowSec));
+  s.scrobbles = (keepFrom === 0 ? older : older.slice(keepFrom)).concat(delta);
+  s.totals = computeTotals(s.scrobbles);
+  s.version++;
 }
 
-function toTimeline(s: TimelineState, anchorSec: number): Timeline {
+async function loadHistory(
+  source: MusicSource,
+  s: TimelineState,
+): Promise<HistoryWindow> {
+  const nowSec = nowSeconds();
+  const cutoffSec = rollingStartSec(nowSec);
+  const base = s.window;
+  const needsFullFetch = base.historyToSec <= 0 || base.historyToSec < cutoffSec;
+  const windowFromSec = needsFullFetch
+    ? cutoffSec
+    : Math.max(cutoffSec, base.historyToSec - OVERLAP_SEC);
+  const older = needsFullFetch
+    ? []
+    : s.scrobbles.slice(lowerBound(s.scrobbles, cutoffSec), lowerBound(s.scrobbles, windowFromSec));
+  const history = await fetchListenBrainzRange(
+    source.username,
+    source.token,
+    windowFromSec - CONTEXT_SEC,
+    nowSec,
+  );
+  let newestHistorySec = base.newestHistorySec;
+  for (const l of history) if (l.ts > newestHistorySec) newestHistorySec = l.ts;
+  return { older, windowFromSec, history, historyToSec: nowSec, newestHistorySec };
+}
+
+async function runHistory(source: MusicSource): Promise<void> {
+  const s = ensureState();
+  try {
+    s.window = await loadHistory(source, s);
+    s.historyOkAt = Date.now();
+    s.historyFailing = false;
+    const healthySpotify = Boolean(source.spotify) && !s.spotifyFailing;
+    s.historyNextAt =
+      Date.now() + (healthySpotify ? HISTORY_REFRESH_MS : HISTORY_FALLBACK_REFRESH_MS);
+    rebuild(s);
+  } catch (error) {
+    s.historyFailing = true;
+    s.historyNextAt = Date.now() + HISTORY_RETRY_MS;
+    logTimeline("error", "listenbrainz", errorMessage(error));
+  }
+}
+
+function mergeIntoRecent(existing: Listen[], incoming: Listen[]): Listen[] {
+  const minTs = nowSeconds() - RECENT_RETENTION_SEC;
+  const byKey = new Map<string, Listen>();
+  for (const l of existing.concat(incoming)) {
+    if (l.ts >= minTs) byKey.set(`${l.ts}|${l.track.toLowerCase()}`, l);
+  }
+  return [...byKey.values()]
+    .sort((a, b) => b.ts - a.ts)
+    .slice(0, RECENT_MAX_ITEMS);
+}
+
+async function runSpotify(auth: SpotifyUserAuth): Promise<void> {
+  const s = ensureState();
+  try {
+    const fullResync =
+      s.recentCursorMs === 0 || Date.now() - s.spotifyOkAt > SPOTIFY_FULL_RESYNC_MS;
+    const { listens, newestMs } = await fetchSpotifyPlays(
+      auth,
+      fullResync ? null : s.recentCursorMs,
+    );
+    s.spotifyOkAt = Date.now();
+    s.spotifyFailing = false;
+    s.spotifyNextAt = Date.now() + SPOTIFY_REFRESH_MS;
+    if (newestMs > s.recentCursorMs) s.recentCursorMs = newestMs;
+    if (listens.length > 0) {
+      s.recent = mergeIntoRecent(s.recent, listens);
+      rebuild(s);
+    }
+  } catch (error) {
+    if (!s.spotifyFailing) logTimeline("error", "spotify", errorMessage(error));
+    s.spotifyFailing = true;
+    s.spotifyNextAt = Math.max(Date.now() + SPOTIFY_REFRESH_MS, spotifyBlockedUntil);
+  }
+}
+
+function health(s: TimelineState, source: MusicSource): MusicHealth {
+  const nowSec = nowSeconds();
+  const lagging = s.recent.some(
+    (l) =>
+      l.ts < nowSec - HISTORY_LAG_WARN_SEC && l.ts > s.window.newestHistorySec + 5,
+  );
+  return {
+    spotify: !source.spotify ? "off" : s.spotifyFailing ? "error" : "ok",
+    history:
+      s.historyFailing || s.historyOkAt === 0 ? "error" : lagging ? "lagging" : "ok",
+  };
+}
+
+function toTimeline(s: TimelineState, source: MusicSource): Timeline {
+  const syncedAt = Math.max(s.spotifyOkAt, s.historyOkAt);
   return {
     scrobbles: s.scrobbles,
-    fromSec: anchorSec - ROLLING_DAYS * SECONDS_PER_DAY,
-    toSec: s.coveredToSec,
-    fetchedAt: s.fetchedAt,
+    fromSec: rollingStartSec(nowSeconds()),
+    fetchedAt: syncedAt > 0 ? syncedAt : snapshot.generatedAt,
+    totals: s.totals,
+    version: s.version,
+    health: health(s, source),
   };
 }
 
-async function refresh(
-  username: string,
-  token: string,
-  anchorSec: number,
-  base: TimelineState,
-): Promise<TimelineState> {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const upToSec = Math.min(anchorSec, nowSec);
-  const cutoffSec = upToSec - ROLLING_DAYS * SECONDS_PER_DAY;
-  const needsFullFetch =
-    base.coveredToSec <= 0 || base.coveredToSec < cutoffSec;
-  const fromSec = needsFullFetch
-    ? cutoffSec
-    : Math.max(cutoffSec, base.coveredToSec - OVERLAP_SEC);
-
-  if (fromSec > upToSec) {
-    return {
-      scrobbles: pruneOld(base.scrobbles, cutoffSec),
-      coveredToSec: base.coveredToSec,
-      fetchedAt: base.fetchedAt,
-    };
-  }
-
-  const delta = await fetchRangeOrThrow(username, token, fromSec, upToSec);
-  const keptBase = needsFullFetch
-    ? []
-    : base.scrobbles.filter((s) => s.ts >= cutoffSec && s.ts < fromSec);
-  const merged = keptBase.concat(delta);
-
-  return { scrobbles: merged, coveredToSec: upToSec, fetchedAt: Date.now() };
+export function peekTimeline(source: MusicSource): Timeline {
+  return toTimeline(ensureState(), source);
 }
 
-let state: TimelineState | null = null;
-let pending: Promise<TimelineState> | null = null;
-
-export function peekTimeline(): Timeline | null {
-  if (!state) return null;
-  return toTimeline(state, state.coveredToSec);
-}
-
-export async function getTimeline(
-  username: string,
-  token: string,
-  anchorSec: number,
-  options?: { force?: boolean },
-): Promise<Timeline> {
-  const force = options?.force === true;
-  if (!state) state = decodeSnapshot();
-
+export async function getTimeline(source: MusicSource): Promise<Timeline> {
+  const s = ensureState();
   const now = Date.now();
-  if (!force && now - state.fetchedAt < TIMELINE_TTL_MS) {
-    return toTimeline(state, anchorSec);
+
+  if (now >= s.historyNextAt && !historyInflight) {
+    historyInflight = runHistory(source).finally(() => {
+      historyInflight = null;
+    });
+  }
+  if (source.spotify && now >= s.spotifyNextAt && !spotifyInflight) {
+    spotifyInflight = runSpotify(source.spotify).finally(() => {
+      spotifyInflight = null;
+    });
   }
 
-  if (pending) {
-    try {
-      return toTimeline(await pending, anchorSec);
-    } catch (err) {
-      if (state.fetchedAt > 0) return toTimeline(state, anchorSec);
-      throw err;
-    }
+  if (historyInflight) {
+    keepAlive(historyInflight);
+    if (s.historyOkAt === 0 && !s.historyFailing) await historyInflight;
   }
+  if (spotifyInflight) await spotifyInflight;
 
-  const base = state;
-  const run = refresh(username, token, anchorSec, base).then((s) => {
-    state = s;
-    return s;
-  });
-  pending = run;
-  void run.catch(() => {}).finally(() => {
-    if (pending === run) pending = null;
-  });
-
-  try {
-    return toTimeline(await run, anchorSec);
-  } catch (err) {
-    if (state.fetchedAt > 0) return toTimeline(state, anchorSec);
-    throw err;
+  if (s.historyOkAt === 0) {
+    throw new Error("ListenBrainz history is not available yet");
   }
+  return toTimeline(s, source);
 }
 
-const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-const DAY_MS = 86_400_000;
+const IST_OFFSET_SEC = 19_800;
 const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
-function istParts(ms: number) {
-  const ist = new Date(ms + IST_OFFSET_MS);
-  return {
-    year: ist.getUTCFullYear(),
-    month: ist.getUTCMonth(),
-    date: ist.getUTCDate(),
-  };
-}
-
-function istMidnightUtcMs(p: { year: number; month: number; date: number }) {
-  return Date.UTC(p.year, p.month, p.date) - IST_OFFSET_MS;
-}
-
-function toIstDateString(ms: number): string {
-  const { year, month, date } = istParts(ms);
-  return `${year}-${String(month + 1).padStart(2, "0")}-${String(date).padStart(2, "0")}`;
+function istDay(sec: number): number {
+  return Math.floor((sec + IST_OFFSET_SEC) / SECONDS_PER_DAY);
 }
 
 export function istDayStartSec(nowMs: number): number {
-  return Math.floor(istMidnightUtcMs(istParts(nowMs)) / 1000);
+  return istDay(Math.floor(nowMs / 1000)) * SECONDS_PER_DAY - IST_OFFSET_SEC;
 }
 
 export interface DailyScrobble {
@@ -397,37 +664,33 @@ export function dailyBuckets(
   days: number,
   nowMs: number,
 ): DailyScrobble[] {
-  const todayStart = istMidnightUtcMs(istParts(nowMs));
-  const counts = new Map<string, number>();
-  for (const s of timeline.scrobbles) {
-    const key = toIstDateString(s.ts * 1000);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+  const today = istDay(Math.floor(nowMs / 1000));
+  const firstDay = today - days + 1;
+  const counts = new Array<number>(days).fill(0);
+  const { scrobbles } = timeline;
+  const start = lowerBound(scrobbles, firstDay * SECONDS_PER_DAY - IST_OFFSET_SEC);
+  for (let i = start; i < scrobbles.length; i++) {
+    const idx = istDay(scrobbles[i].ts) - firstDay;
+    if (idx >= 0 && idx < days) counts[idx]++;
   }
-
-  const out: DailyScrobble[] = [];
-  for (let i = days - 1; i >= 0; i--) {
-    const dayStart = todayStart - i * DAY_MS;
-    const d = new Date(dayStart + IST_OFFSET_MS);
-    const label = `${DAY_LABELS[d.getUTCDay()]} ${d.getUTCDate()}`;
-    out.push({
-      name: label,
-      scrobbles: counts.get(toIstDateString(dayStart)) ?? 0,
-    });
-  }
-  return out;
+  return counts.map((scrobbles, i) => {
+    const d = new Date((firstDay + i) * SECONDS_PER_DAY * 1000);
+    return { name: `${DAY_LABELS[d.getUTCDay()]} ${d.getUTCDate()}`, scrobbles };
+  });
 }
 
 export function listeningStreak(timeline: Timeline, nowMs: number): number {
-  const days = new Set<string>();
-  for (const s of timeline.scrobbles) days.add(toIstDateString(s.ts * 1000));
+  const { scrobbles } = timeline;
+  let cursor = scrobbles.length - 1;
+  const playedOn = (day: number): boolean => {
+    while (cursor >= 0 && istDay(scrobbles[cursor].ts) > day) cursor--;
+    return cursor >= 0 && istDay(scrobbles[cursor].ts) === day;
+  };
 
-  const todayStart = istMidnightUtcMs(istParts(nowMs));
-  let streak = days.has(toIstDateString(todayStart)) ? 1 : 0;
-
-  for (let i = 1; ; i++) {
-    const dayStart = todayStart - i * DAY_MS;
-    if (dayStart < timeline.fromSec * 1000) break;
-    if (!days.has(toIstDateString(dayStart))) break;
+  const today = istDay(Math.floor(nowMs / 1000));
+  let streak = playedOn(today) ? 1 : 0;
+  for (let day = today - 1; day * SECONDS_PER_DAY - IST_OFFSET_SEC >= timeline.fromSec; day--) {
+    if (!playedOn(day)) break;
     streak++;
   }
   return streak;
@@ -445,9 +708,10 @@ export function topArtists(
 ): ArtistCount[] {
   const counts = new Map<string, number>();
   const labels = new Map<string, string>();
+  const { scrobbles } = timeline;
 
-  for (const s of timeline.scrobbles) {
-    if (s.ts < sinceSec) continue;
+  for (let i = lowerBound(scrobbles, sinceSec); i < scrobbles.length; i++) {
+    const s = scrobbles[i];
     const key = s.artist.toLowerCase();
     counts.set(key, (counts.get(key) ?? 0) + 1);
     if (!labels.has(key)) labels.set(key, s.artist);
@@ -465,17 +729,15 @@ export interface HeatmapWeek {
 }
 
 export function calendarWeeks(nowMs: number, count: number): HeatmapWeek[] {
-  const istDate = new Date(nowMs + IST_OFFSET_MS);
-  const day = istDate.getUTCDay();
-  const daysSinceMonday = (day + 6) % 7;
+  const today = istDay(Math.floor(nowMs / 1000));
+  const daysSinceMonday = (new Date(today * SECONDS_PER_DAY * 1000).getUTCDay() + 6) % 7;
   const currentMonStartSec =
-    istDayStartSec(nowMs) - daysSinceMonday * SECONDS_PER_DAY;
+    (today - daysSinceMonday) * SECONDS_PER_DAY - IST_OFFSET_SEC;
 
   const weeks: HeatmapWeek[] = [];
   for (let i = count - 1; i >= 0; i--) {
     const from = currentMonStartSec - i * SECONDS_PER_WEEK;
-    const to = from + SECONDS_PER_WEEK - 1;
-    weeks.push({ from, to });
+    weeks.push({ from, to: from + SECONDS_PER_WEEK - 1 });
   }
   return weeks;
 }
@@ -485,20 +747,20 @@ export function weeklyPlayMatrix(
   weeks: HeatmapWeek[],
   artists: ArtistCount[],
 ): number[][] {
-  const rowByKey = new Map<string, number[]>();
-  const keys = artists.map((a) => a.name.toLowerCase());
-  keys.forEach((k) => rowByKey.set(k, new Array(weeks.length).fill(0)));
+  const rows = artists.map(() => new Array<number>(weeks.length).fill(0));
+  if (!weeks.length) return rows;
 
-  if (!weeks.length) return keys.map((k) => rowByKey.get(k)!);
+  const rowByKey = new Map<string, number[]>();
+  artists.forEach((a, i) => rowByKey.set(a.name.toLowerCase(), rows[i]));
 
   const first = weeks[0].from;
-  for (const s of timeline.scrobbles) {
+  const { scrobbles } = timeline;
+  for (let i = lowerBound(scrobbles, first); i < scrobbles.length; i++) {
+    const s = scrobbles[i];
     const row = rowByKey.get(s.artist.toLowerCase());
     if (!row) continue;
-    if (s.ts < first) continue;
     const ix = Math.floor((s.ts - first) / SECONDS_PER_WEEK);
     if (ix >= 0 && ix < weeks.length) row[ix] += 1;
   }
-
-  return keys.map((k) => rowByKey.get(k)!);
+  return rows;
 }

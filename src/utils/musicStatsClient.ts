@@ -1,4 +1,5 @@
 import { scheduleRadialHeatmapWarmup } from "../components/musicRadialHeatmapWarmup";
+import { refreshRadialHeatmap } from "./radialHeatmapClient";
 import {
   CLIENT_FRESH_MS,
   CLIENT_POLL_MS,
@@ -33,10 +34,8 @@ export interface MusicStatsData {
 
 export type MusicStatsSnapshot = LiveSnapshot<MusicStatsData>;
 
-const PERSISTENT_CACHE_KEY = "nikshaan_music_stats_v1";
+const PERSISTENT_CACHE_KEY = "nikshaan_music_stats_v2";
 const PERSISTENT_TTL_MS = 24 * 60 * 60 * 1000;
-const FRESH_MS = CLIENT_FRESH_MS;
-const POLL_MS = CLIENT_POLL_MS;
 
 function validateMusicStats(data: unknown): MusicStatsData {
   if (typeof data !== "object" || data === null) {
@@ -61,11 +60,12 @@ const resource = createLiveResource<MusicStatsData>({
   url: "api/music-stats",
   snapshotUrl: "api/snapshot/music-stats.json",
   validate: validateMusicStats,
-  freshMs: FRESH_MS,
+  freshMs: CLIENT_FRESH_MS,
   staleAfterMs: CLIENT_STALE_MS,
-  pollMs: POLL_MS,
+  pollMs: CLIENT_POLL_MS,
   maxAgeMs: PERSISTENT_TTL_MS,
   onFetch: scheduleRadialHeatmapWarmup,
+  onChange: refreshRadialHeatmap,
 });
 
 export function getMusicStatsSnapshot(): MusicStatsSnapshot {

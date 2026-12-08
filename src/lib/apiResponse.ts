@@ -2,26 +2,26 @@ import { waitUntil } from "@vercel/functions";
 
 export type CdnProfile = "music" | "default" | "stale";
 
-const CDN: Record<CdnProfile, { sMaxAge: number; swr: number }> = {
-  music: { sMaxAge: 30, swr: 30 },
-  default: { sMaxAge: 300, swr: 1800 },
-  stale: { sMaxAge: 10, swr: 30 },
+const CDN: Record<CdnProfile, { maxAge: number; sMaxAge: number; swr: number }> = {
+  music: { maxAge: 0, sMaxAge: 5, swr: 5 },
+  default: { maxAge: 30, sMaxAge: 300, swr: 1800 },
+  stale: { maxAge: 0, sMaxAge: 5, swr: 15 },
 };
-
-const BROWSER_MAX_AGE = 30;
 
 export interface JsonResponseOptions {
   status?: number;
   cacheStatus: string;
   fetchedAt: number;
   cdn: CdnProfile;
+  headers?: Record<string, string>;
 }
 
 export function jsonResponse(
   data: unknown,
-  { status = 200, cacheStatus, fetchedAt, cdn }: JsonResponseOptions,
+  { status = 200, cacheStatus, fetchedAt, cdn, headers: extra }: JsonResponseOptions,
 ): Response {
   const headers: Record<string, string> = {
+    ...extra,
     "Content-Type": "application/json",
     "X-Cache-Status": cacheStatus,
     "X-Fetched-At": String(fetchedAt),
@@ -30,9 +30,9 @@ export function jsonResponse(
   if (status >= 400) {
     headers["Cache-Control"] = "no-store";
   } else {
-    const { sMaxAge, swr } = CDN[cdn];
+    const { maxAge, sMaxAge, swr } = CDN[cdn];
     headers["Cache-Control"] =
-      `public, max-age=${BROWSER_MAX_AGE}, s-maxage=${sMaxAge}, stale-while-revalidate=${swr}`;
+      `public, max-age=${maxAge}, s-maxage=${sMaxAge}, stale-while-revalidate=${swr}`;
   }
 
   return new Response(JSON.stringify(data), { status, headers });
