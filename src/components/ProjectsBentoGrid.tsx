@@ -8,6 +8,7 @@ import {
   MessageCircle,
   ChevronLeft,
   ChevronRight,
+  RotateCw,
 } from "lucide-react";
 import { modalKeyFromHash, useHashModalOpen } from "../hooks/useModalHistory";
 import cardsData from "../data/cardsdata.json";
@@ -239,6 +240,106 @@ function OssShimmerBar({
   );
 }
 
+interface OssOrg {
+  name: string;
+  logo: string;
+  count: number;
+}
+
+const OSS_STRIP_MAX_ORGS = 5;
+
+function OssStrip({
+  contributions,
+  error,
+  orgs,
+}: {
+  contributions: Contribution[] | null;
+  error: boolean;
+  orgs: OssOrg[];
+}) {
+  const loading = !contributions && !error;
+  const failed = !contributions && error;
+  const total = contributions?.length ?? 0;
+  const visible = orgs.slice(0, OSS_STRIP_MAX_ORGS);
+  const hidden = orgs.length - visible.length;
+
+  return (
+    <div className="oss-strip">
+      <div className="oss-strip__lead">
+        <h3 className="oss-strip__title">Open Source</h3>
+        {loading ? (
+          <Placeholder className="oss-strip__meta h-[1lh] w-[16ch] rounded-sm" />
+        ) : failed ? (
+          <p className="oss-strip__meta" role="status">
+            Couldn't load right now
+          </p>
+        ) : total === 0 ? (
+          <p className="oss-strip__meta">No contributions yet</p>
+        ) : (
+          <p className="oss-strip__meta">
+            {total} contribution{total === 1 ? "" : "s"}
+            <span className="hidden sm:inline">
+              {" "}
+              · {orgs.length} org{orgs.length === 1 ? "" : "s"}
+            </span>
+          </p>
+        )}
+      </div>
+
+      <div className="oss-strip__rail">
+        {loading ? (
+          [0, 1, 2].map((i) => (
+            <Placeholder key={i} className="oss-strip__node-skel rounded-full" />
+          ))
+        ) : failed ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              retryOssContributions();
+            }}
+            className="oss-strip__retry"
+          >
+            <RotateCw size={12} aria-hidden="true" />
+            Retry
+          </button>
+        ) : (
+          <>
+            {visible.map((org, i) => (
+              <span
+                key={org.name}
+                className="oss-strip__node"
+                style={{ "--i": i } as React.CSSProperties}
+                title={`${org.name} · ${org.count} contribution${org.count === 1 ? "" : "s"}`}
+              >
+                <img
+                  src={org.logo}
+                  alt=""
+                  width={24}
+                  height={24}
+                  loading="lazy"
+                  decoding="async"
+                  className="oss-strip__logo"
+                />
+                <span className="oss-strip__org">{org.name}</span>
+                <span className="oss-strip__count">{org.count}</span>
+              </span>
+            ))}
+            {hidden > 0 && (
+              <span
+                className="oss-strip__node oss-strip__node--more"
+                style={{ "--i": visible.length } as React.CSSProperties}
+              >
+                +{hidden}
+              </span>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const ProjectsBentoGrid: React.FC = () => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [originId, setOriginId] = useState<string | null>(null);
@@ -316,20 +417,17 @@ const ProjectsBentoGrid: React.FC = () => {
     return startLlmRepoStarsPolling(setLlmStars, setLlmStarsFailed);
   }, []);
 
-  const orgLogos = useMemo(() => {
+  const orgs = useMemo(() => {
     if (!contributions) return [];
-    const seen = new Set<string>();
-    const logos: string[] = [];
+    const byOrg = new Map<string, OssOrg>();
     for (const c of contributions) {
-      const org = c.repoName.split("/")[0];
-      if (seen.has(org)) continue;
-      seen.add(org);
-      logos.push(c.orgLogo);
+      const name = c.repoName.split("/")[0];
+      const org = byOrg.get(name);
+      if (org) org.count += 1;
+      else byOrg.set(name, { name, logo: c.orgLogo, count: 1 });
     }
-    return logos;
+    return [...byOrg.values()].sort((a, b) => b.count - a.count);
   }, [contributions]);
-
-  const orgCount = orgLogos.length;
 
   const selectedItem: any = useMemo(
     () => cardsData.find((item) => item.id === selectedId),
@@ -518,91 +616,15 @@ const ProjectsBentoGrid: React.FC = () => {
           ))}
 
           <BentoCard
-            span="wide"
+            span="wideShort"
+            padded={false}
             expandable
             onActivate={() => openCard(OSS_MODAL_ID)}
             selected={originId === OSS_MODAL_ID}
             layoutId={`card-${OSS_MODAL_ID}`}
             aria-label="Open Source Contributions - view all"
           >
-            <div className="flex h-full flex-col gap-6">
-              <div className="min-w-0 space-y-2">
-                  <h3 className="font-bold">Open Source</h3>
-                  <p className="type-body-sm text-[var(--text-secondary)]">
-                    Merged PRs and issues on organization-owned repos.
-                  </p>
-                  {!contributions && !ossError ? (
-                    <Placeholder className="h-[1lh] w-[22ch] max-w-full type-body-sm rounded-md" />
-                  ) : ossError ? (
-                    <LoadError
-                      what="contributions"
-                      onRetry={retryOssContributions}
-                      className="items-start text-left"
-                    />
-                  ) : contributions?.length === 0 ? (
-                    <p className="type-body-sm text-[var(--text-tertiary)] italic">
-                      No contributions yet - check back soon.
-                    </p>
-                  ) : (
-                    <p className="type-body-sm text-[var(--text-secondary)]">
-                      {contributions!.length} contribution
-                      {contributions!.length === 1 ? "" : "s"} · {orgCount} org
-                      {orgCount === 1 ? "" : "s"}
-                    </p>
-                  )}
-                </div>
-
-              {!contributions && !ossError ? (
-                <div className="grid min-w-0 flex-1 grid-cols-1 gap-4 sm:grid-cols-2">
-                  {[0, 1, 2, 3].map((i) => (
-                    <div
-                      key={i}
-                      className="flex min-w-0 items-start gap-3 rounded-[var(--radius-control)] bg-[var(--surface-raised)]/40 p-3"
-                    >
-                      <Placeholder className="size-8 shrink-0 rounded-full" />
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <OssShimmerBar />
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <OssShimmerBar width={96} tone="caption" />
-                          <OssShimmerBar width={40} tone="caption" />
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-
-              {contributions && contributions.length > 0 ? (
-                <div className="grid min-w-0 flex-1 grid-cols-1 gap-4 sm:grid-cols-2">
-                  {contributions.slice(0, 4).map((c) => (
-                    <div
-                      key={c.id}
-                      className="flex min-w-0 items-start gap-3 rounded-[var(--radius-control)] bg-[var(--surface-raised)]/40 p-3"
-                    >
-                      <img
-                        src={c.orgLogo}
-                        alt=""
-                        loading="lazy"
-                        decoding="async"
-                        className="size-8 shrink-0 rounded-full object-cover bg-[var(--surface-raised)]"
-                      />
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <p className="type-body-sm font-bold truncate text-[var(--text-primary)]">
-                          {c.title}
-                        </p>
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 type-caption text-[var(--text-tertiary)]">
-                          <span className="truncate">{c.repoName}</span>
-                          <span className="flex shrink-0 items-center gap-1">
-                            <Star size={11} aria-hidden="true" />
-                            {c.repoStars.toLocaleString()}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </div>
+            <OssStrip contributions={contributions} error={ossError} orgs={orgs} />
           </BentoCard>
         </BentoGrid>
 
