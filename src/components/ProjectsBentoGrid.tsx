@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { LazyMotion, domAnimation, m } from "framer-motion";
+import { LazyMotion, domAnimation, m, useInstantLayoutTransition } from "framer-motion";
 import {
   Github,
   ExternalLink,
@@ -342,7 +342,6 @@ function OssStrip({
 
 const ProjectsBentoGrid: React.FC = () => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [originId, setOriginId] = useState<string | null>(null);
   const [navDirection, setNavDirection] = useState(0);
   const [activeCategory, setActiveCategory] = useState<"web" | "aiml">("aiml");
   const [restoredScroll, setRestoredScroll] = useState(0);
@@ -366,13 +365,11 @@ const ProjectsBentoGrid: React.FC = () => {
     const card = cardsData.find((item) => item.id === id);
     if (card?.category === "web" || card?.category === "aiml") setActiveCategory(card.category);
     setRestoredScroll(restored?.modalScroll ?? 0);
-    setOriginId(id);
     setSelectedId(id);
   }, []);
 
   const openCard = useCallback((id: string) => {
     setNavDirection(0);
-    setOriginId(id);
     setSelectedId(id);
   }, []);
 
@@ -444,7 +441,6 @@ const ProjectsBentoGrid: React.FC = () => {
 
   const handleClose = useCallback(() => {
     setSelectedId(null);
-    setOriginId(null);
     setRestoredScroll(0);
   }, []);
 
@@ -455,16 +451,18 @@ const ProjectsBentoGrid: React.FC = () => {
     : null;
   const nextProject = canNavigate ? projects[(projectIndex + 1) % projects.length] : null;
 
+  const instantLayout = useInstantLayoutTransition();
   const goToProject = useCallback(
     (step: 1 | -1) => {
       const target = step === 1 ? nextProject : prevProject;
       if (!target) return;
-      setNavDirection(step);
-      setSelectedId(target.id);
-      setRestoredScroll(0);
-      if (wrapperRef.current) wrapperRef.current.scrollTop = 0;
+      instantLayout(() => {
+        setNavDirection(step);
+        setSelectedId(target.id);
+        setRestoredScroll(0);
+      });
     },
-    [nextProject, prevProject],
+    [nextProject, prevProject, instantLayout],
   );
 
   useEffect(() => {
@@ -540,7 +538,7 @@ const ProjectsBentoGrid: React.FC = () => {
               span="third"
               expandable
               onActivate={() => openCard(project.id)}
-              selected={originId === project.id}
+              selected={selectedId === project.id}
               layoutId={`card-${project.id}`}
               aria-label={`${project.data.name} - view case study`}
             >
@@ -620,7 +618,7 @@ const ProjectsBentoGrid: React.FC = () => {
             padded={false}
             expandable
             onActivate={() => openCard(OSS_MODAL_ID)}
-            selected={originId === OSS_MODAL_ID}
+            selected={selectedId === OSS_MODAL_ID}
             layoutId={`card-${OSS_MODAL_ID}`}
             aria-label="Open Source Contributions - view all"
           >
@@ -633,8 +631,7 @@ const ProjectsBentoGrid: React.FC = () => {
             (!!selectedId && !!selectedItem) || selectedId === OSS_MODAL_ID
           }
           onClose={handleClose}
-          layoutId={originId ? `card-${originId}` : undefined}
-          stateId={selectedId ? `card-${selectedId}` : undefined}
+          layoutId={selectedId ? `card-${selectedId}` : undefined}
           historyKey={
             selectedId === OSS_MODAL_ID ? OSS_HISTORY_KEY : (selectedId ?? undefined)
           }
@@ -782,6 +779,7 @@ const ProjectsBentoGrid: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => goToProject(-1)}
+                      data-focus-key="prev"
                       className="project-nav-btn group/nav text-left"
                       aria-label={`Previous project: ${prevProject.data.name}`}
                     >
@@ -796,6 +794,7 @@ const ProjectsBentoGrid: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => goToProject(1)}
+                      data-focus-key="next"
                       className="project-nav-btn group/nav text-right items-end"
                       aria-label={`Next project: ${nextProject.data.name}`}
                     >

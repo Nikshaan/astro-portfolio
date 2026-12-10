@@ -22,6 +22,7 @@ export function useFocusTrap(active: boolean) {
     const raf = requestAnimationFrame(focusFirst);
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      const container = containerRef.current;
       if (e.key !== "Tab" || !container) return;
       const focusables = Array.from(
         container.querySelectorAll<HTMLElement>(FOCUSABLE),

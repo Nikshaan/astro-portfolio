@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useCallback } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useCallback } from "react";
 import { m, motion, AnimatePresence } from "framer-motion";
 import { X } from "lucide-react";
 import { clsx, type ClassValue } from "clsx";
@@ -21,7 +21,6 @@ export interface BentoModalProps {
   initialScrollTop?: number;
   headerActions?: React.ReactNode;
   historyKey?: string;
-  stateId?: string;
   children: React.ReactNode;
 }
 
@@ -35,7 +34,6 @@ export default function BentoModal({
   initialScrollTop = 0,
   headerActions,
   historyKey,
-  stateId,
   children,
 }: BentoModalProps) {
   const trapRef = useFocusTrap(open);
@@ -59,6 +57,20 @@ export default function BentoModal({
   const activeChildren = children ?? lastChildrenRef.current;
   const activeHeaderActions = headerActions ?? lastHeaderActionsRef.current;
   const activeTitleId = titleId || lastTitleIdRef.current;
+
+  const focusKeyRef = useRef<string | null>(null);
+  const shellLayoutIdRef = useRef(activeLayoutId);
+  useLayoutEffect(() => {
+    if (shellLayoutIdRef.current === activeLayoutId) return;
+    shellLayoutIdRef.current = activeLayoutId;
+    const shell = trapRef.current;
+    if (!open || !shell || shell.contains(document.activeElement)) return;
+    const key = focusKeyRef.current;
+    const target =
+      (key && shell.querySelector<HTMLElement>(`[data-focus-key="${key}"]`)) ||
+      shell.querySelector<HTMLElement>("[data-autofocus]");
+    target?.focus({ preventScroll: true });
+  }, [activeLayoutId, open, trapRef]);
 
   useEffect(() => {
     return () => unlockPageScroll();
@@ -105,13 +117,17 @@ export default function BentoModal({
           />
 
           <motion.div
+            key={activeLayoutId}
             ref={trapRef}
             layoutId={activeLayoutId}
             data-bento-shell=""
             data-bento-frozen=""
             role="dialog"
             aria-modal="true"
-            data-history-modal={stateId ?? activeLayoutId}
+            data-history-modal={activeLayoutId}
+            onFocus={(e) => {
+              focusKeyRef.current = (e.target as HTMLElement).dataset.focusKey ?? null;
+            }}
             aria-labelledby={activeTitleId}
             className={cn(
               "relative w-full max-w-2xl max-h-[80vh] overflow-hidden rounded-[var(--radius-card)] border shadow-2xl flex flex-col",
